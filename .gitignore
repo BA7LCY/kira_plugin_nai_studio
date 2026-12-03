@@ -1,0 +1,30 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime data and generated artifacts
+data/
+.test-runtime/
+.test-deps/
+.artifacts/
+node_modules/
+dist/
+_pack/
+
+# Local environments
+.venv/
+.env
+.env.*
+
+# Release archives
+*.zip
+
+# Local-only development notes and tooling
+.tmp-*
+docs/
+scripts/
+AGENTS.md
+.deploy.local.md

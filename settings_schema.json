@@ -1,0 +1,549 @@
+{
+  "connection": {
+    "type": "section",
+    "name": "图片接口",
+    "collapsed": true,
+    "fields": {
+      "connections": {
+        "type": "string",
+        "name": "连接列表",
+        "default": "[]",
+        "hint": "在 NAI Studio 页面的插件配置里维护；这里是 JSON 文本，一般不用手改。"
+      },
+      "chain": {
+        "type": "string",
+        "name": "连接顺序",
+        "default": "[]",
+        "hint": "在 NAI Studio 页面里拖动排序，松手即保存；这里是连接 id 的 JSON 数组，留空表示按列表顺序。"
+      },
+      "timeout": {
+        "type": "integer",
+        "name": "最多等图秒数",
+        "default": 300,
+        "minimum": 1,
+        "maximum": 900,
+        "hint": "默认 300。可填 1-900 的整数。"
+      },
+      "vibe_timeout": {
+        "type": "integer",
+        "name": "风格参考最多等几秒",
+        "default": 20,
+        "minimum": 1,
+        "maximum": 120,
+        "hint": "默认 20。读取风格参考时要单独问接口，超过这个时间就换下一条连接。"
+      },
+      "breaker_threshold": {
+        "type": "integer",
+        "name": "连续失败几次后熔断",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 20,
+        "hint": "默认 3。某条连接连续失败到这个次数就排到最后兜底，其它连接没出图时仍会试它，冷却后恢复正常顺序。"
+      },
+      "breaker_cooldown": {
+        "type": "integer",
+        "name": "熔断冷却秒数",
+        "default": 120,
+        "minimum": 0,
+        "maximum": 86400,
+        "hint": "默认 120。冷却只影响先试谁：冷却中的连接会排到最后兜底，不会因此完全不出图；冷却结束后恢复正常顺序。"
+      },
+      "probe_relays": {
+        "type": "switch",
+        "name": "出图前先探测接口",
+        "default": false,
+        "hint": "默认关。开启后每次出图前先用空请求探测备用接口是否可用，自动跳过失效的中转站；官方接口不探测。"
+      }
+    }
+  },
+  "nai4": {
+    "type": "section",
+    "name": "NAI 4.5",
+    "collapsed": true,
+    "fields": {
+      "model": {
+        "type": "string",
+        "name": "模型名",
+        "default": "nai-diffusion-4-5-full",
+        "hint": "默认 nai-diffusion-4-5-full。可选官方完整版 nai-diffusion-4-5-full 或精选版 nai-diffusion-4-5-curated。",
+        "options": [
+          "nai-diffusion-4-5-full",
+          "nai-diffusion-4-5-curated"
+        ]
+      },
+      "size": {
+        "type": "string",
+        "name": "默认图片尺寸",
+        "default": "832x1216",
+        "hint": "默认 832x1216。可填 宽x高，或提示词里的分辨率词：方图、竖图、横图、长图、宽图。"
+      },
+      "steps": {
+        "type": "integer",
+        "name": "生成步数",
+        "default": 23,
+        "minimum": 1,
+        "maximum": 28,
+        "hint": "默认 23。可填 1-28 的整数。"
+      },
+      "scale": {
+        "type": "float",
+        "name": "提示词影响强度",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 20,
+        "hint": "默认 5。可填 1-20 的数字。"
+      },
+      "sampler": {
+        "type": "string",
+        "name": "生成算法",
+        "default": "k_euler_ancestral",
+        "hint": "默认 k_euler_ancestral。只能选下拉里的算法；NAI 4.5 没有 DDIM，填别的保存时会提示选项无效。",
+        "options": [
+          "k_euler",
+          "k_euler_ancestral",
+          "k_dpmpp_2m",
+          "k_dpmpp_2m_sde",
+          "k_dpmpp_2s_ancestral",
+          "k_dpmpp_sde"
+        ]
+      },
+      "noise_schedule": {
+        "type": "string",
+        "name": "细节生成方式",
+        "default": "karras",
+        "hint": "默认 karras。只能选 karras、exponential、polyexponential；NAI 4.5 与 5 都不支持 native。",
+        "options": [
+          "karras",
+          "exponential",
+          "polyexponential"
+        ]
+      },
+      "cfg_rescale": {
+        "type": "float",
+        "name": "强度修正",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 20,
+        "hint": "默认 0。可填 0-20 的数字。"
+      },
+      "variety_plus": {
+        "type": "switch",
+        "name": "Variety+ 增强",
+        "default": false,
+        "hint": "默认关。开启后向官方接口发送 skip_cfg_above_sigma 延迟采样参数；只有 NAI 4.5 支持，NAI 5 已取消该参数，开启也不会发送。"
+      },
+      "smea": {
+        "type": "switch",
+        "name": "SMEA 采样增强",
+        "default": false,
+        "hint": "默认关。不再随请求发送，只参与本地的 Anlas 费用估算（官方接口已不收 sm 字段）。"
+      },
+      "smea_dyn": {
+        "type": "switch",
+        "name": "SMEA Dynamic",
+        "default": false,
+        "hint": "默认关。不再随请求发送，只参与本地的 Anlas 费用估算，且需同时开启 SMEA。"
+      },
+      "negative_prompt": {
+        "type": "textarea",
+        "name": "负面提示词（Undesired Content）",
+        "default": "",
+        "hint": "默认空。这里填的就是 NovelAI 的 Undesired Content，原样发给官方接口，不回显到聊天。"
+      },
+      "uc_preset": {
+        "type": "string",
+        "name": "官方排除预设",
+        "options": [
+          "heavy",
+          "light",
+          "humanFocus",
+          "furryFocus",
+          "none"
+        ],
+        "option_labels": {
+          "heavy": "Heavy",
+          "light": "Light",
+          "humanFocus": "Human Focus",
+          "furryFocus": "Furry Focus",
+          "none": "不用预设"
+        },
+        "default": "none",
+        "hint": "默认不用预设，只发上面填的文字，不会偷偷加官方排除词。需要时可选 Heavy / Light / Human Focus / Furry Focus，官方那一组会一起发给接口。"
+      }
+    }
+  },
+  "nai5": {
+    "type": "section",
+    "name": "NAI 5",
+    "collapsed": true,
+    "fields": {
+      "model": {
+        "type": "string",
+        "name": "模型名",
+        "default": "nai-diffusion-5-full",
+        "hint": "默认 nai-diffusion-5-full。可选官方完整版 nai-diffusion-5-full、精选版 nai-diffusion-5-curated，或 Medium（Turbo）快速档 nai-diffusion-5-full-medium；选它时步数固定 14、Euler Ancestral、Heavy 排除预设，负面词和细节生成方式不会发出去。",
+        "options": [
+          "nai-diffusion-5-full",
+          "nai-diffusion-5-curated",
+          "nai-diffusion-5-full-medium"
+        ]
+      },
+      "size": {
+        "type": "string",
+        "name": "默认图片尺寸",
+        "default": "832x1216",
+        "hint": "默认 832x1216。可填 宽x高，或提示词里的分辨率词：方图、竖图、横图、长图、宽图。"
+      },
+      "steps": {
+        "type": "integer",
+        "name": "生成步数",
+        "default": 28,
+        "minimum": 1,
+        "maximum": 28,
+        "hint": "默认 28。可填 1-28 的整数。"
+      },
+      "scale": {
+        "type": "float",
+        "name": "提示词影响强度",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 20,
+        "hint": "默认 5。可填 1-20 的数字。"
+      },
+      "sampler": {
+        "type": "string",
+        "name": "生成算法",
+        "default": "k_euler_ancestral",
+        "hint": "默认 k_euler_ancestral。只能选下拉里的算法；NAI 5 没有 DPM++ SDE，也没有 DDIM，填别的保存时会提示选项无效。",
+        "options": [
+          "k_euler_ancestral",
+          "k_euler",
+          "k_dpmpp_2s_ancestral",
+          "k_dpmpp_2m_sde",
+          "k_dpmpp_2m"
+        ]
+      },
+      "noise_schedule": {
+        "type": "string",
+        "name": "细节生成方式",
+        "default": "karras",
+        "hint": "默认 karras。只能选 karras、exponential、polyexponential；NAI 4.5 与 5 都不支持 native。",
+        "options": [
+          "karras",
+          "exponential",
+          "polyexponential"
+        ]
+      },
+      "cfg_rescale": {
+        "type": "float",
+        "name": "强度修正",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 20,
+        "hint": "默认 0。可填 0-20 的数字。"
+      },
+      "variety_plus": {
+        "type": "switch",
+        "name": "Variety+ 增强",
+        "default": false,
+        "hint": "默认关。开启后向官方接口发送 skip_cfg_above_sigma 延迟采样参数；只有 NAI 4.5 支持，NAI 5 已取消该参数，开启也不会发送。"
+      },
+      "smea": {
+        "type": "switch",
+        "name": "SMEA 采样增强",
+        "default": false,
+        "hint": "默认关。不再随请求发送，只参与本地的 Anlas 费用估算（官方接口已不收 sm 字段）。"
+      },
+      "smea_dyn": {
+        "type": "switch",
+        "name": "SMEA Dynamic",
+        "default": false,
+        "hint": "默认关。不再随请求发送，只参与本地的 Anlas 费用估算，且需同时开启 SMEA。"
+      },
+      "negative_prompt": {
+        "type": "textarea",
+        "name": "负面提示词（Undesired Content）",
+        "default": "",
+        "hint": "默认空。这里填的就是 NovelAI 的 Undesired Content，原样发给官方接口，不回显到聊天。"
+      },
+      "uc_preset": {
+        "type": "string",
+        "name": "官方排除预设",
+        "options": [
+          "heavy",
+          "light",
+          "humanFocus",
+          "furryFocus",
+          "none"
+        ],
+        "option_labels": {
+          "heavy": "Heavy",
+          "light": "Light",
+          "humanFocus": "Human Focus",
+          "furryFocus": "Furry Focus",
+          "none": "不用预设"
+        },
+        "default": "none",
+        "hint": "默认不用预设，只发上面填的文字，不会偷偷加官方排除词。需要时可选 Heavy / Light / Human Focus / Furry Focus，官方那一组会一起发给接口。"
+      }
+    }
+  },
+  "access": {
+    "type": "section",
+    "name": "聊天与权限",
+    "collapsed": true,
+    "fields": {
+      "default_family": {
+        "type": "string",
+        "name": "聊天默认模型",
+        "options": [
+          "nai4",
+          "nai5"
+        ],
+        "default": "nai4",
+        "hint": "默认 nai4。可选 nai4 或 nai5。"
+      },
+      "mode": {
+        "type": "string",
+        "name": "使用模式",
+        "options": [
+          "public",
+          "allowlist",
+          "nai5_allowlist"
+        ],
+        "default": "nai5_allowlist",
+        "option_labels": {
+          "public": "所有人可用",
+          "allowlist": "仅白名单可用",
+          "nai5_allowlist": "NAI 5 仅白名单可用"
+        },
+        "hint": "默认 NAI 5 仅白名单可用。可选 所有人可用 / 仅白名单可用 / NAI 5 仅白名单可用。"
+      },
+      "allowlist": {
+        "type": "list",
+        "name": "白名单",
+        "default": [],
+        "hint": "默认空。每行填 用户ID 或 适配器名:用户ID。"
+      },
+      "tag_lookup": {
+        "type": "switch",
+        "name": "查 Danbooru 标签",
+        "default": true,
+        "hint": "默认开。不确定标签时，只把英文候选词（例如 orange_cat）发给 Danbooru 查询，不发送聊天原句；普通生图不查。用 true 开、false 关，其他值不能保存；关闭后隐藏查词入口、不联网。"
+      },
+      "auto_fragments": {
+        "type": "switch",
+        "name": "按描述选用分类预设",
+        "default": true,
+        "hint": "默认开。可选 true 或 false。",
+        "locales": {
+          "en": {
+            "name": "Match prompt presets to description",
+            "hint": "Default on. Use true or false."
+          }
+        }
+      },
+      "extra_image_tools": {
+        "type": "switch",
+        "name": "额外图片工具",
+        "default": false,
+        "hint": "默认关。打开后 augment 多四样：线稿化 lineart、草图 sketch、清理杂物 declutter（走接口，会花 Anlas），以及像素对齐 pixel-snap（只在本地算，不花 Anlas，只适合像素画）。关着时这四样不出现在工具选项里。"
+      },
+      "enhance": {
+        "type": "switch",
+        "name": "增强放大",
+        "default": false,
+        "hint": "默认关。打开后 generate 可以填 enhance 1-5 档：把底图放大约 2 倍重绘，并自动加上防糊的那段提示词；V5 选第 5 档且底图不到 2.4MP 时改由服务端放大。按放大后的尺寸计费，不在免费额度内。关着时工具里没有这个参数。"
+      },
+      "inpaint_padding": {
+        "type": "integer",
+        "name": "局部重画留白",
+        "default": 96,
+        "hint": "默认 96。可填 32-192 的整数，只在聚焦重画（focus=true）时生效：圈周围多留多少像素一起放大重画，留得越多上下文越完整，请求尺寸也越大。",
+        "minimum": 32,
+        "maximum": 192
+      },
+      "mask_grow": {
+        "type": "integer",
+        "name": "蒙版扩张",
+        "default": 0,
+        "hint": "默认 0（不扩）。可填 0-64 的整数：找到圈之后再往外扩几像素，顺带补上圈上的小缺口。圈画得紧、边缘总差一点时调大一点；扩太多会把圈外也改掉。",
+        "minimum": 0,
+        "maximum": 64
+      },
+      "result_prompt": {
+        "type": "string",
+        "name": "结果提示词",
+        "default": "",
+        "hint": "结束之后发一句话给模型让它生成回复。留空则只给模型结构化事实；填了会作为指令；{{facts}} 只能出现一次，写成它就会替换成任务事实。默认留空，可选。"
+      }
+    }
+  },
+  "ai_upscale": {
+    "type": "section",
+    "name": "AI 超分",
+    "collapsed": true,
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "启用 AI 超分",
+        "default": false,
+        "hint": "默认关。只有用户在本条聊天消息明确要求 AI 超分，才把所选图片交给下面配置的服务。不会改走其它方式。"
+      },
+      "backend": {
+        "type": "string",
+        "name": "超分接法",
+        "default": "comfyui",
+        "options": [
+          "comfyui",
+          "http",
+          "script"
+        ],
+        "option_labels": {
+          "comfyui": "ComfyUI 直连",
+          "http": "通用 HTTP",
+          "script": "本机脚本"
+        },
+        "hint": "默认 ComfyUI。也可选通用 HTTP 或本机脚本；插件不安装模型或推理环境。"
+      },
+      "comfy_url": {
+        "type": "string",
+        "name": "ComfyUI 地址",
+        "default": "",
+        "show_if": {
+          "backend": "comfyui"
+        },
+        "hint": "默认空。填 Kira 能访问的地址，例如 http://127.0.0.1:8188。不要加账号、密码或查询参数；开启时必填。"
+      },
+      "workflow": {
+        "type": "textarea",
+        "name": "API 格式工作流",
+        "default": "",
+        "show_if": {
+          "backend": "comfyui"
+        },
+        "hint": "默认空，使用内置动漫 ESRGAN 模板。自定义时粘贴含 NAI Input、NAI Scale、NAI Output 三个绑定节点的 API 格式 JSON，最多 16000 字符；格式不对不能启用。"
+      },
+      "http_url": {
+        "type": "string",
+        "name": "超分 HTTP 地址",
+        "default": "",
+        "show_if": {
+          "backend": "http"
+        },
+        "hint": "默认空。填完整 POST 地址，例如 http://127.0.0.1:8190/upscale。收 image 和 scale，直接回图；不要加账号、密码或查询参数。"
+      },
+      "script_path": {
+        "type": "string",
+        "name": "可信脚本路径",
+        "default": "",
+        "show_if": {
+          "backend": "script"
+        },
+        "hint": "默认空。只接受部署者已登记的绝对路径，例如 /opt/upscale/run.py 或 D:/upscale/run.bat。未登记不执行，.bat 只在 Windows 可用。"
+      },
+      "timeout": {
+        "type": "integer",
+        "name": "最多等待秒数",
+        "default": 120,
+        "minimum": 10,
+        "maximum": 300,
+        "hint": "默认 120 秒，可填 10–300 秒整数。超时停止等待，不会再次提交；外部服务可能仍在处理。"
+      }
+    }
+  },
+  "queue": {
+    "type": "section",
+    "name": "后台绘图与画廊",
+    "collapsed": true,
+    "fields": {
+      "workers": {
+        "type": "integer",
+        "name": "同时生成数量",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 8,
+        "hint": "默认 2。可填 1-8 的整数。"
+      },
+      "capacity": {
+        "type": "integer",
+        "name": "最多待处理任务",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 100,
+        "hint": "默认 10。可填 1-100 的整数。"
+      },
+      "per_user": {
+        "type": "integer",
+        "name": "每人每会话任务上限",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 100,
+        "hint": "默认 4。可填 1-100 的整数。"
+      },
+      "batch": {
+        "type": "integer",
+        "name": "一次最多生成张数",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 8,
+        "hint": "默认 4。可填 1-8 的整数。普通生成超出上限会截断；指定来源重画（roll）超出上限会拒绝，不提交。例如上限为 4 时，指定来源重画 5 张会拒绝。"
+      },
+      "cooldown": {
+        "type": "integer",
+        "name": "两次提交间隔秒数",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 86400,
+        "hint": "默认 0。可填 0-86400 的整数。"
+      },
+      "failure_strategy": {
+        "type": "string",
+        "name": "失败后做什么",
+        "default": "continue",
+        "options": ["continue", "stop"],
+        "hint": "默认 continue（继续）。可选 continue/stop；填 stop 会在自动安全重试用完后，停住仍在排队的同批任务，例如 stop。正在处理的任务继续，不取消可能已扣费的请求，不删图片；停住的任务可在任务页确认后重画。只影响之后新提交的任务，填其它值会提示选项无效。"
+      },
+      "retries": {
+        "type": "integer",
+        "name": "失败自动重试次数",
+        "default": 1,
+        "minimum": 0,
+        "maximum": 5,
+        "hint": "默认 1。可填 0-5 的整数。全部连接都没图以后，只有整条尝试链都能确认未被受理（限流 429 或连接没建立）才自动重发，种子不变；出现过超时、断连或 5xx 就留在任务页人工处理。填 0 表示一律人工，之后改设置只影响新任务。填错会拒绝保存。"
+      },
+      "retry_delay": {
+        "type": "integer",
+        "name": "重试间隔秒数",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 300,
+        "hint": "默认 5。可填 0-300 的整数，例如 10 表示首次普通退避等 10 秒；之后每次翻倍，普通退避最多 60 秒。接口要求的 Retry-After 是等待下限，最多 91 秒；从首次提交算起超过 5 分钟就不再自动重试。之后改设置只影响新任务。填错会拒绝保存。"
+      },
+      "retry_jitter": {
+        "type": "integer",
+        "name": "重试抖动百分比",
+        "default": 25,
+        "minimum": 0,
+        "maximum": 100,
+        "hint": "默认 25。可填 0-100 的整数。实际等待时间在这个百分比内随机浮动，避免几个任务同时重试撞在一起；填 0 表示严格按间隔等。填错会拒绝保存。"
+      },
+      "max_images": {
+        "type": "integer",
+        "name": "每个模型最多保留图片数",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 100000,
+        "hint": "默认 0，表示不限制。可填 0-100000 的整数；NAI 4.5 与 NAI 5 分别计算，超过后清理该模型最旧的图片，收藏图片不会被自动清理。"
+      },
+      "retention_days": {
+        "type": "integer",
+        "name": "图片保留天数",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 36500,
+        "hint": "默认 0，表示不过期。可填 0-36500 的整数；生成超过 N 天的图片自动清理，收藏图片不会被自动清理。与数量上限同时设置时，先删过期的，再删超出数量的。"
+      }
+    }
+  }
+}
