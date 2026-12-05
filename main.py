@@ -4879,20 +4879,19 @@ class NaiStudio(BasePlugin):
         )
         logger.info("发送图片 sid=%s 字节=%d 类型=%s", sid, len(data), mime)
         recipient = await self._delivery_session(sid, expected_session_id)
-        result = await asyncio.wait_for(
-            self.ctx.send_message_chain(
-                recipient,
-                MessageChain(
-                    [
-                        Image(
-                            "base64://" + base64.b64encode(data).decode(),
-                            mime=mime,
-                        )
-                    ]
-                ),
-            ),
-            120,
-        )
+        # 适配器要把 base64 落到 data/temp 才发送得出去，那份副本发完就没用了。
+        # 宿主的 del_cache() 没有任何调用方，temp 清理要等 24 小时或攒够 50 个文件，
+        # 所以这里发完立刻删掉：画廊删图之后不会在 data/temp 留下残影。
+        element = Image("base64://" + base64.b64encode(data).decode(), mime=mime)
+        try:
+            result = await asyncio.wait_for(
+                self.ctx.send_message_chain(recipient, MessageChain([element])),
+                120,
+            )
+        finally:
+            drop = getattr(element, "del_cache", None)
+            if callable(drop):
+                drop()
         if result is None or not result.ok:
             raise RemoteError("图片发送未确认，没有重新生成")
         self.repo.remember_sent(sid, getattr(result, "message_id", None))

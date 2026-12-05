@@ -38,6 +38,23 @@ class NumberingContractTests(unittest.TestCase):
             self.assertNotIn(name, text)
 
 
+class ScopeContractTests(unittest.TestCase):
+    """工具的职责边界：只认自己画过的图，不去翻宿主的临时目录。"""
+
+    def test_the_entry_only_owns_pictures_this_plugin_drew(self):
+        text = instructions.TOOL_DESCRIPTIONS["nai"]
+        self.assertIn("只管本插件自己画出来的图", text)
+        self.assertIn("自拍", text)
+        self.assertIn("不要用文件工具", text)
+        self.assertIn("data/temp", text)
+
+    def test_find_and_resend_stay_inside_the_gallery(self):
+        for name in ("nai_find", "nai_resend"):
+            text = instructions.TOOL_DESCRIPTIONS[name]
+            self.assertIn("本插件画过的图", text, name)
+            self.assertIn("文件工具", text, name)
+
+
 class InspectContractTests(unittest.TestCase):
     def test_inspect_says_the_prompt_can_be_reused_whole(self):
         text = instructions.TOOL_DESCRIPTIONS["nai_inspect"]

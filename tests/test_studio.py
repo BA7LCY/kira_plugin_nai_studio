@@ -1160,6 +1160,55 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image.mime, "image/png")
         self.assertEqual(base64.b64decode(await image.to_base64()), PNG)
 
+    async def test_sending_removes_the_temp_copy_the_adapter_made(self):
+        """适配器把 base64 落到 data/temp 才发得出去，发完这份副本必须删掉。"""
+        made = []
+
+        class TempImage:
+            def __init__(self, data, mime=None, **_):
+                self.data = data
+                self.mime = mime
+                self.dropped = 0
+                made.append(self)
+
+            def del_cache(self):
+                self.dropped += 1
+
+        async def ok(recipient, chain):
+            return KiraIMSentResult(ok=True)
+
+        async def broken(recipient, chain):
+            raise RuntimeError("fixture-send-failed")
+
+        with patch.object(main_module, "Image", TempImage), patch.object(
+            self.ctx, "send_message_chain", ok
+        ):
+            await self.plugin.send_image("qq:gm:group", PNG)
+        self.assertEqual(made[-1].dropped, 1)
+        with patch.object(main_module, "Image", TempImage), patch.object(
+            self.ctx, "send_message_chain", broken
+        ):
+            with self.assertRaises(RuntimeError):
+                await self.plugin.send_image("qq:gm:group", PNG)
+        self.assertEqual(made[-1].dropped, 1)
+
+    async def test_send_cleanup_tolerates_a_host_without_del_cache(self):
+        """老一点儿的宿主没有 del_cache，发图不能因此报错。"""
+
+        class StaleImage:
+            def __init__(self, data, mime=None, **_):
+                self.data = data
+                self.mime = mime
+
+            @property
+            def file(self):
+                return self.data
+
+        before = self.ctx.send_message_chain.await_count
+        with patch.object(main_module, "Image", StaleImage):
+            await self.plugin.send_image("qq:gm:group", PNG)
+        self.assertEqual(self.ctx.send_message_chain.await_count, before + 1)
+
     async def test_find_returns_a_handle_and_retrieve_sends_that_picture(self):
         await self.generate()
         await self.finish()
