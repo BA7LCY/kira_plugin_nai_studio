@@ -1159,7 +1159,13 @@ class _BackupPresets:
         return self.repo.backup_preset_entries()
 
     def save(self, document):
-        return self.repo.save_presets(int(document.get("revision", 0)), document)
+        # 修订号来自本地库；真写坏了也要给一句能看懂的话，而不是让裸 int()
+        # 把备份导入变成一条 500。
+        try:
+            revision = int((document or {}).get("revision", 0))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("预设库的修订号已损坏，重新载入后再导入") from exc
+        return self.repo.save_presets(revision, document)
 
 
 class _BackupSettings:
@@ -1409,6 +1415,8 @@ class NaiStudio(BasePlugin):
                 logger.info("removed orphan previews count=%s", stale_previews)
             self.register_global_tools()
         except Exception:
+            # 启动失败以前只向上抛，日志里什么都没有；先留一份完整堆栈再收尾。
+            logger.exception("初始化失败，正在关闭后台任务")
             try:
                 if self.worker:
                     await self.worker.close()

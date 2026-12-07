@@ -287,7 +287,71 @@ def plain_excerpt(text):
     return " ".join(stripped.split())[:120]
 
 
-def error_hint(status, body):
+# 上游经常把收到的密钥原样回显（「invalid api_key: sk-…」），而这段正文会进日志、
+# 任务备注和健康账本；公开仓库里用户还会把报错贴到群里。回显前先按本次真正用到
+# 的密钥逐字抹掉，再按常见的凭据写法兜一层，免得换个写法就漏。
+_SECRET_FIELDS = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "api-key",
+    "api_key",
+    "apikey",
+    "access-token",
+    "access_token",
+    "refresh-token",
+    "refresh_token",
+    "token",
+    "secret",
+    "password",
+    "密钥",
+    "令牌",
+    "密码",
+)
+_HEADER_SECRET = re.compile(r"\b(Bearer|Basic|Token)\s+[^\s\"',;<>)]{4,}", re.I)
+_FIELD_SECRET = re.compile(
+    r"([\"']?(?:"
+    + "|".join(re.escape(word) for word in _SECRET_FIELDS)
+    # 值前面先排除 Bearer/Basic/Token 这类方案词，否则整条
+    # 「Authorization: Bearer xxx」会被先当成字段值抹掉，剩下两个空白标记。
+    + r")[\"']?\s*[:=]\s*)(?!Bearer\b|Basic\b|Token\b)"
+    r"(\"[^\"]{4,}\"|'[^']{4,}'|[^\s,;}\]&]{4,})",
+    re.I,
+)
+
+
+def redact(text, secrets=()):
+    """抹掉一段文字里的凭据，其余内容原样保留。
+
+    只替换本次请求用到的密钥和常见的凭据写法，所以「密钥无效」「额度不足」
+    这类提示照样读得懂；宁可留着原话，也不把整段日志变成一串星号。
+    """
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        value = bytes(text).decode("utf-8", "replace")
+    else:
+        value = str(text or "")
+    value = _HEADER_SECRET.sub(lambda match: f"{match.group(1)} [已隐藏]", value)
+    value = _FIELD_SECRET.sub(lambda match: f"{match.group(1)}[已隐藏]", value)
+    for secret in secrets:
+        if not secret:
+            continue
+        if isinstance(secret, (bytes, bytearray, memoryview)):
+            needle = bytes(secret).decode("utf-8", "replace")
+        else:
+            needle = str(secret)
+        # 太短的串换掉会误伤正常文字，而真正的密钥不会这么短。
+        if len(needle) >= 4:
+            value = value.replace(needle, "[已隐藏]")
+    return value
+
+
+def error_hint(status, body, secrets=()):
+    """一句能看懂的原因；密钥之类的凭据不会跟着出去。"""
+    return redact(_hint_text(status, body), secrets)
+
+
+def _hint_text(status, body):
     text = body[:2000].decode("utf-8", "replace")
     try:
         data = json.loads(text)
@@ -1000,7 +1064,7 @@ class ImageClient:
                             proxy=proxy,
                             allow_redirects=False,
                         ) as response:
-                            return await self._read_response(response, name)
+                            return await self._read_response(response, name, key)
                     wire = {"data": buffered} if buffered is not None else {"json": payload}
                     async with session.post(
                         endpoint,
@@ -1012,7 +1076,7 @@ class ImageClient:
                         proxy=proxy,
                         allow_redirects=False,
                     ) as response:
-                        return await self._read_response(response, name)
+                        return await self._read_response(response, name, key)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 unaccepted = isinstance(exc, aiohttp.ClientConnectorError)
                 last_error = RemoteError(
@@ -1086,10 +1150,13 @@ class ImageClient:
             error=reason,
         )
 
-    async def _read_response(self, response, name):
+    async def _read_response(self, response, name, key=""):
         body = await read_response(response, 40 * 1024 * 1024)
         if response.status not in {200, 201}:
-            snippet = body[:300].decode("utf-8", "replace")
+            # 这次请求的密钥是唯一确定会出现在正文里的凭据，逐字抹掉；其它
+            # 常见写法由 redact 兜底，日志和用户看到的提示都从这里出去。
+            secrets = (key,) if key else ()
+            snippet = redact(body[:300], secrets)
             request_id = request_id_from(response, body)
             if request_id:
                 logger.warning(
@@ -1106,7 +1173,7 @@ class ImageClient:
                     response.status,
                     snippet,
                 )
-            hint = error_hint(response.status, body)
+            hint = error_hint(response.status, body, secrets)
             # The hint says what actually went wrong (额度不足, 密钥无效,
             # 上游超时); keeping it in the message means a single-connection
             # failure reads as a sentence instead of a bare status code.
@@ -2258,7 +2325,8 @@ class ImageClient:
                     "接口返回的不是图片：provider=%s 长度=%d 开头=%r",
                     self.label(name),
                     len(body),
-                    body[:60],
+                    # 200 却不是图，多半是网关自己的错误页；正文里可能带着回显的密钥。
+                    redact(body[:60], (key,) if key else ()),
                 )
                 raise RemoteError("官方接口返回的不是图片，没有重新生成") from exc
             return result, name, fallback_from, seed
