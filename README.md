@@ -6,7 +6,7 @@
 
 聊天里说句话就出图 · 网页里管预设和图库
 
-[![version](https://img.shields.io/badge/version-1.0.0-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
+[![version](https://img.shields.io/badge/version-1.0.1-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
 [![Kira](https://img.shields.io/badge/Kira-%E2%89%A53.0.2-3d7fbf)](https://github.com/BA7LCY/kira_plugin_nai_studio)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](https://www.python.org/)
 [![license](https://img.shields.io/badge/license-GPL--3.0-9aa0a6)](https://github.com/BA7LCY/kira_plugin_nai_studio/blob/main/LICENSE)
