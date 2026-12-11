@@ -1290,6 +1290,7 @@ class NaiStudio(BasePlugin):
         self.invocations = KiraInvocationAdapter(getattr(ctx, "session_mgr", None))
         self._tool_scope_memory = ScopeMemory()
         self._completion_tools = {}
+        self._tool_blocks = {}
         self._tag_lookup = self.services.tag_lookup(enabled=self.tag_lookup_enabled)
         self._ai_upscaler = ai_upscale.Upscaler()
         self.repo = None
@@ -4765,6 +4766,17 @@ class NaiStudio(BasePlugin):
             return "reply", model
         return "silent", model
 
+    # 只有用户自己点名 nai，或者回复插件发过的消息，这一轮才把绘图工具交出去。
+    TOOL_MODES = frozenset({"explicit", "reply"})
+
+    def wants_tools(self, mode):
+        """这一轮该不该把绘图工具交给模型。"""
+        return mode in self.TOOL_MODES
+
+    def drop_tools(self, req):
+        """把本插件的工具从这一轮的请求里收回来。"""
+        req.tool_set.remove(*DRAW_TOOLS)
+
     @on.llm_request(priority=Priority.LOW)
     async def ensure_tools(self, event, req, tag_set, *_):
         """最后刷新本轮投影；可信子代理保留自己继承的独立工具。"""
@@ -4773,8 +4785,13 @@ class NaiStudio(BasePlugin):
         if self.is_completion(event):
             return
         mode, model = self.route(event)
-        if mode == "optout" or (mode != "silent" and not self.allows(event, model)):
-            req.tool_set.remove("nai")
+        if not self.wants_tools(mode):
+            self.drop_tools(req)
+            if mode != "silent":
+                logger.debug("本轮不给绘图工具 route=%s model=%s", mode, model)
+            return
+        if not self.allows(event, model):
+            self.drop_tools(req)
             logger.debug("本轮不给绘图工具 route=%s model=%s", mode, model)
             return
         tools = self.tools(event)
@@ -4796,11 +4813,12 @@ class NaiStudio(BasePlugin):
             self.inject_completion(event, req)
             return
         mode, model = self.route(event)
-        if mode == "optout":
-            req.tool_set.remove("nai")
-            logger.debug("route=optout model=%s tools=0", model)
+        if not self.wants_tools(mode):
+            self.drop_tools(req)
+            if mode != "silent":
+                logger.debug("route=%s model=%s tools=0", mode, model)
             return
-        if mode != "silent" and not self.allows(event, model):
+        if not self.allows(event, model):
             logger.debug("本轮模型不在可选范围，不提供绘图工具 model=%s", model)
             return
         tools = self.tools(event)
@@ -4832,21 +4850,77 @@ class NaiStudio(BasePlugin):
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12], len(payload)
 
+    # 工具块按会话记一份指纹：缓存断点要能点名是哪个工具在变。
+    TOOL_BLOCK_MEMORY = 32
+    PROMPT_DIGEST_LIMIT = 12
+
+    @staticmethod
+    def digest(text, size=8):
+        return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:size]
+
+    def block_digests(self, prompts):
+        """按块名给提示词算短指纹，变的是哪一块一眼能看出来。"""
+        return ",".join(
+            f"{getattr(prompt, 'name', '?')}:{self.digest(getattr(prompt, 'content', ''))}"
+            for prompt in prompts[: self.PROMPT_DIGEST_LIMIT]
+        ) or "-"
+
+    def context_digests(self, req):
+        """会话记忆按 1/2/4/8… 条累计算指纹，跨轮比一比就知道断在第几条。"""
+        boundaries = {1, 2, 4, 8, 16, 32, 64}
+        running, marks = [], []
+        for index, message in enumerate(req.messages, start=1):
+            values = message.to_dict() if hasattr(message, "to_dict") else message
+            running.append(json.dumps(values, ensure_ascii=False, sort_keys=True, default=str))
+            if index in boundaries:
+                marks.append(f"{index}:{self.digest(''.join(running))}")
+        return ",".join(marks) or "-"
+
+    def tool_digests(self, req):
+        """把工具块拆成每个工具的短指纹，变的是谁一眼能看出来。"""
+        digests = {}
+        for item in req.tool_set.to_list():
+            function = item.get("function") if isinstance(item, dict) else None
+            name = str((function or {}).get("name", ""))
+            payload = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+            digests[name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+        return digests
+
     def log_tool_block(self, event, req, *, completed):
-        """完成轮记一句工具块，普通轮只在工具集变化时记。
+        """完成轮记一句工具块，普通轮只在工具块真的变了时记。
 
         每一轮都打 DEBUG 会淹掉排查用的日志（也有断言在看着），所以只在这两种
-        情况下出声：完成轮（缓存断点就发生在这轮），以及工具集真的变了。
+        情况下出声：完成轮（缓存断点就发生在这轮），以及工具块真的变了。
         """
-        names = [tool.name for tool in req.tool_set.tools]
         fingerprint, size = self.tool_block_fingerprint(req)
-        if not completed:
-            previous = self._completion_tools.get(getattr(event, "sid", None))
-            if previous is not None and [tool.name for tool in previous] == names:
-                return
+        digests = self.tool_digests(req)
+        sid = getattr(event, "sid", None)
+        cache = self._tool_blocks
+        previous = cache.pop(sid, None)
+        cache[sid] = (fingerprint, digests)
+        while len(cache) > self.TOOL_BLOCK_MEMORY:
+            cache.pop(next(iter(cache)), None)
+        if previous is None:
+            logger.debug(
+                "工具块 首次 完成轮=%s 数量=%d 指纹=%s 字节=%d",
+                completed, len(digests), fingerprint, size,
+            )
+            return
+        before_fingerprint, before = previous
+        if before_fingerprint == fingerprint and not completed:
+            return
+        changed = sorted(name for name, digest in digests.items() if before.get(name) != digest)
+        gone = sorted(name for name in before if name not in digests)
+        marks = [*changed, *(f"-{name}" for name in gone)]
         logger.debug(
-            "工具块 完成轮=%s 数量=%d 指纹=%s 字节=%d 名称=%s",
-            completed, len(names), fingerprint, size, ",".join(names),
+            "工具块 完成轮=%s 数量=%d 指纹=%s 字节=%d 变化=%s",
+            completed, len(digests), fingerprint, size, ",".join(marks) or "无",
+        )
+        logger.debug(
+            "提示词 系统=%s 用户=%s 上下文=%s",
+            self.block_digests(req.system_prompt),
+            self.block_digests(req.user_prompt),
+            self.context_digests(req),
         )
 
     def keep_completion_tools(self, event, req):

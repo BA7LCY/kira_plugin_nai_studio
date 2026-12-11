@@ -408,17 +408,42 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.sessions[batch.sid] = batch.session
         return batch
 
-    async def test_ordinary_turns_keep_the_entry_without_routing_logs_at_debug(self):
+    async def test_plain_turns_get_no_drawing_tools_and_no_debug_logs(self):
+        """没点名、也没回复插件消息：连注册好的入口都收回去，而且不刷 DEBUG。"""
         access = self.plugin.plugin_cfg["access"]
         access["mode"] = "public"
         with self.assertNoLogs("plugin", level="DEBUG"):
             for user, model in (("alice", "nai4"), ("bob", "nai5"), ("alice", "nai4")):
                 access["default_family"] = model
                 batch = self.batch(user=user)
-                request = LLMRequest(tool_set=ToolSet())
+                request = LLMRequest(tool_set=ToolSet(self.plugin.tools(batch)))
+                await self.plugin.ensure_tools(batch, request, TagSet())
                 await self.plugin.inject(batch, request, TagSet())
-                action = request.tool_set.get("nai").parameters["properties"]["action"]
-                self.assertEqual(action["enum"], ["prepare"])
+                self.assertNotIn("nai", request.tool_set)
+
+    async def test_replying_to_our_own_message_still_gets_the_tools(self):
+        """回复插件自己发的消息也算点名，改参数不用再打一遍 nai。"""
+        batch = self.batch(text="改成侧一点的角度")
+        self.plugin.repo.remember_sent(batch.sid, "nai-sent-gate")
+        message = batch.messages[-1]
+        message.chain = [fixtures.Reply(message_id="nai-sent-gate"), *message.chain]
+        request = LLMRequest(tool_set=ToolSet())
+        await self.plugin.inject(batch, request, TagSet())
+        self.assertIn("nai", request.tool_set)
+
+    async def test_tool_block_log_names_the_tool_that_changed(self):
+        """缓存断点排查要能点名：变的是哪个工具，不是只报整块指纹。"""
+        batch = self.batch(text="用 nai 看看")
+        first = LLMRequest(tool_set=ToolSet(self.plugin.tools(batch)))
+        with self.assertLogs("plugin", level="DEBUG") as captured:
+            self.plugin.log_tool_block(batch, first, completed=False)
+        self.assertTrue(any("首次" in record.getMessage() for record in captured.records))
+
+        second = LLMRequest(tool_set=ToolSet(self.plugin.tools(batch)))
+        second.tool_set.get("nai").description = "换了一段说明"
+        with self.assertLogs("plugin", level="DEBUG") as captured:
+            self.plugin.log_tool_block(batch, second, completed=True)
+        self.assertTrue(any("变化=nai" in record.getMessage() for record in captured.records))
 
     async def test_named_and_reply_routes_still_log_at_info(self):
         named = self.batch("用 nai 看接口状态")
@@ -438,7 +463,7 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_prepare_is_metadata_only_and_next_real_hook_exposes_the_requested_group(self):
-        batch = self.batch()
+        batch = self.batch(text="用 nai 看看")
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(batch, request, TagSet())
         tool = request.tool_set.get("nai")
@@ -651,7 +676,7 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         return snapshots
 
     async def test_native_kira_root_loop_loads_then_uses_schema_without_reinjecting(self):
-        snapshots = await self.offline_loop(self.batch())
+        snapshots = await self.offline_loop(self.batch(text="用 nai 看看"))
         self.assertEqual(
             snapshots[0][0]["function"]["parameters"]["properties"]["action"]["enum"], ["prepare"]
         )

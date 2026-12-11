@@ -1774,20 +1774,20 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs()[0]["state"], "send_uncertain")
         self.plugin.client.generate.assert_awaited_once()
 
-    async def test_nai_tool_survives_a_turn_that_never_says_nai(self):
-        """A follow-up like 改成某预设 must still be able to call the tool."""
+    async def test_a_turn_without_nai_gets_no_drawing_tools(self):
+        """没说 nai、也没回复插件消息：这一轮连入口工具都不给。"""
         tags = TagSet()
-        request = LLMRequest(tool_set=ToolSet())
+        request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
         await self.plugin.inject(event(text="正常说一句"), request, tags)
         self.assertIsNone(tags.get("img"))
-        self.assertEqual({tool.name for tool in request.tool_set.tools}, {"nai"})
+        self.assertFalse({tool.name for tool in request.tool_set.tools} & set(main_module.DRAW_TOOLS))
         names = {prompt.name for prompt in request.system_prompt}
         self.assertNotIn("nai_studio_tools", names, "generic turns get no drawing nudge")
         self.assertNotIn("nai_studio", names)
 
         request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
         await self.plugin.ensure_tools(event(text="正常说一句"), request, TagSet())
-        self.assertIn("nai", {tool.name for tool in request.tool_set.tools})
+        self.assertFalse({tool.name for tool in request.tool_set.tools} & set(main_module.DRAW_TOOLS))
 
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(event(text="用nai画一只猫"), request, TagSet())
