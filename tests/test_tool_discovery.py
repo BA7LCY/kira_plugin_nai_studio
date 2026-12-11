@@ -508,6 +508,59 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs(), [])
         self.plugin.client.generate.assert_not_awaited()
 
+    async def test_model_defaults_to_the_setting_when_the_user_names_nothing(self):
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai4"
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        batch = self.batch(text="用 NAI 画一只猫")
+        with self.assertLogs("plugin", level="INFO") as captured:
+            await self.plugin.tools(batch)[0].execute(
+                batch, action="generate", prompt="a cat", model="nai5", preview=True
+            )
+        self.assertEqual(seen[-1]["model"], "nai4")
+        self.assertIn("按设置用 nai4", "\n".join(r.getMessage() for r in captured.records))
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+
+    async def test_a_named_model_beats_whatever_the_assistant_filled_in(self):
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai4"
+        self.plugin.plugin_cfg["access"]["mode"] = "public"
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        batch = self.batch(text="用 nai5 画一只猫")
+        with self.assertLogs("plugin", level="INFO") as captured:
+            await self.plugin.tools(batch)[0].execute(
+                batch, action="generate", prompt="a cat", model="nai4", preview=True
+            )
+        self.assertEqual(seen[-1]["model"], "nai5")
+        self.assertIn("按用户说的来", "\n".join(r.getMessage() for r in captured.records))
+
+    async def test_recalling_the_last_settings_keeps_its_model(self):
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        batch = self.batch(text="用 NAI 再画一张")
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai4"
+        await self.plugin.tools(batch)[0].execute(
+            batch, action="generate", prompt="a cat", model="nai5", recall=True, preview=True
+        )
+        self.assertEqual(seen[-1]["model"], "nai5")
+        self.plugin.client.generate.assert_not_awaited()
+
     async def test_unloaded_unknown_and_forged_fields_never_reach_business(self):
         batch = self.batch(text="用 NAI 画一张")
         # steps 属于 sampling 组，现在会按 T3-b 补齐加载，不再算非法字段；

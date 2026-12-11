@@ -4825,6 +4825,13 @@ class NaiStudio(BasePlugin):
         while len(cache) > self.COMPLETION_TOOL_CACHE:
             cache.pop(next(iter(cache)), None)
 
+    def tool_block_fingerprint(self, req):
+        """工具块的指纹：名字对得上不代表内容一样，描述和参数一变缓存就断。"""
+        payload = json.dumps(
+            req.tool_set.to_list(), ensure_ascii=False, sort_keys=True, default=str
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12], len(payload)
+
     def log_tool_block(self, event, req, *, completed):
         """完成轮记一句工具块，普通轮只在工具集变化时记。
 
@@ -4832,13 +4839,14 @@ class NaiStudio(BasePlugin):
         情况下出声：完成轮（缓存断点就发生在这轮），以及工具集真的变了。
         """
         names = [tool.name for tool in req.tool_set.tools]
+        fingerprint, size = self.tool_block_fingerprint(req)
         if not completed:
             previous = self._completion_tools.get(getattr(event, "sid", None))
             if previous is not None and [tool.name for tool in previous] == names:
                 return
         logger.debug(
-            "工具块 完成轮=%s 数量=%d 名称=%s",
-            completed, len(names), ",".join(names),
+            "工具块 完成轮=%s 数量=%d 指纹=%s 字节=%d 名称=%s",
+            completed, len(names), fingerprint, size, ",".join(names),
         )
 
     def keep_completion_tools(self, event, req):
