@@ -662,6 +662,25 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.inject(notice, second, TagSet())
         self.assertEqual([tool.name for tool in second.tool_set.tools], before)
 
+    async def test_completion_tool_block_is_byte_for_byte_the_previous_one(self):
+        """上一轮最后一个请求发的工具块，通知轮要一字不差地再发一次。
+
+        只比名字不够：参数表在 prepare 之后会变长，描述也可能跟着模型变。
+        这里直接比整个工具块的指纹。
+        """
+        normal = fixtures.event()
+        first = LLMRequest(tool_set=ToolSet())
+        await self.plugin.inject(normal, first, TagSet())
+        tool = first.tool_set.get("nai")
+        await tool.execute(normal, action="prepare", operation="generate")
+        loaded = self.plugin.tool_block_fingerprint(first)
+
+        notice = fixtures.event()
+        notice.messages[-1].extra = {"nai_studio_completion": True, "nai_studio_facts": ["一张好了"]}
+        second = LLMRequest(tool_set=ToolSet())
+        await self.plugin.inject(notice, second, TagSet())
+        self.assertEqual(self.plugin.tool_block_fingerprint(second), loaded)
+
     async def test_completion_still_refuses_to_spend_money(self):
         """工具留在工具块里，但通知轮调用只会得到一句拒绝。"""
         notice = fixtures.event()
