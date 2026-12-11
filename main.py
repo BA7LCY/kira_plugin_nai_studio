@@ -540,6 +540,22 @@ def provider_schema(value):
     return value
 
 
+# 聊天里点名的型号词：默认一律按设置写死，只有用户自己说了型号才换。
+MODEL_MENTIONS = (
+    ("nai5", ("nai5", "nai-5", "v5")),
+    ("nai4", ("nai4", "nai-4", "v4.5", "v4", "4.5")),
+)
+
+
+def named_family(text):
+    """用户这轮自己点名了哪一族，没点名返回 None。"""
+    flat = str(text or "").lower().replace("-", "").replace(" ", "")
+    for key, words in MODEL_MENTIONS:
+        if any(word.replace("-", "") in flat for word in words):
+            return key
+    return None
+
+
 class StudioTool(BaseTool):
     def __init__(self, plugin, name, description, properties, required=()):
         self.plugin, self.name, self.description = plugin, name, description
@@ -692,6 +708,35 @@ class NaiTool(StudioTool):
             return result
         return {**parsed, **facts}
 
+    def settle_model(self, event, kwargs, live):
+        """型号以设置和用户的话为准，模型自己挑的不算数。
+
+        工具定义里 model 不是必填，模型看见可选列表就爱自己挑最新的那一档，
+        用户明明只在设置里选了 nai4。所以：用户这轮没点名型号时一律回到设置里
+        的默认；点名了就必须按点名的那一族来。沿用上次参数（recall/inherit）时
+        以记录为准，不动。
+        """
+        given = kwargs.get("model")
+        if not isinstance(given, str) or not given.strip():
+            return
+        if kwargs.get("recall") or kwargs.get("inherit"):
+            return
+        default = self.plugin.option("access", "default_family", "nai4")
+        mentioned = named_family(live.input_text)
+        try:
+            self.plugin.model_allowed(event, family(given))
+        except ValueError:
+            # 越权挑的型号要让权限检查自己报错，不能偷偷换成默认档混过去。
+            return
+        if mentioned is None:
+            if family(given) != family(default):
+                logger.info("模型 %s 是这轮自己挑的，用户没点名型号，按设置用 %s", given, default)
+                kwargs["model"] = default
+            return
+        if family(given) != mentioned:
+            logger.info("用户点名 %s，模型填的是 %s，按用户说的来", mentioned, given)
+            kwargs["model"] = mentioned
+
     async def execute(self, event, **kwargs):
         corrections = []
         try:
@@ -706,6 +751,7 @@ class NaiTool(StudioTool):
             # 配置、权限和可信输入每次重读，不靠旧工具对象或模型传入的上下文。
             live = self.plugin.tools(event, scope_text=self.scope_text)[0]
             self.refresh_schema(live)
+            self.settle_model(event, kwargs, live)
             action = kwargs.pop("action", "")
             if not isinstance(action, str):
                 raise ValueError("action 要是操作名")
@@ -1454,6 +1500,7 @@ class NaiStudio(BasePlugin):
             enhance=self.option("access", "enhance", False),
             ai_upscale=self.option("ai_upscale", "enabled", False) is True,
             tag_lookup=self.tag_lookup_enabled(),
+            default_model=self.option("access", "default_family", "nai4"),
         )
         spec = project_spec(specs, ToolScope())
         tool = NaiTool(self, spec, catalog=specs)
@@ -4667,6 +4714,7 @@ class NaiStudio(BasePlugin):
             extra_effects=bool(self.option("access", "extra_image_tools", False)),
             enhance=bool(self.option("access", "enhance", False)),
             tag_lookup=self.tag_lookup_enabled(),
+            default_model=self.option("access", "default_family", "nai4"),
             ai_upscale=context.source == "direct"
             and self.option("ai_upscale", "enabled", False) is True
             and ai_upscale.requested(self._upscale_text(event)),
@@ -4778,12 +4826,19 @@ class NaiStudio(BasePlugin):
             cache.pop(next(iter(cache)), None)
 
     def log_tool_block(self, event, req, *, completed):
-        """每轮记下工具块的名称与顺序：缓存断点只有对比两轮才看得出来。"""
+        """完成轮记一句工具块，普通轮只在工具集变化时记。
+
+        每一轮都打 DEBUG 会淹掉排查用的日志（也有断言在看着），所以只在这两种
+        情况下出声：完成轮（缓存断点就发生在这轮），以及工具集真的变了。
+        """
         names = [tool.name for tool in req.tool_set.tools]
-        cached = self._completion_tools.get(getattr(event, "sid", None))
+        if not completed:
+            previous = self._completion_tools.get(getattr(event, "sid", None))
+            if previous is not None and [tool.name for tool in previous] == names:
+                return
         logger.debug(
-            "工具块 完成轮=%s 数量=%d 有记录=%s 名称=%s",
-            completed, len(names), bool(cached), ",".join(names),
+            "工具块 完成轮=%s 数量=%d 名称=%s",
+            completed, len(names), ",".join(names),
         )
 
     def keep_completion_tools(self, event, req):
