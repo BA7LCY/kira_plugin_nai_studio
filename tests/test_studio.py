@@ -1664,10 +1664,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             if prompt.name == "nai_studio_completion"
         ]
         self.assertEqual(len(completion), 1)
-        # No instruction, no label: the facts are the whole message.
-        self.assertEqual(
-            completion[0], "\n".join(notice.message.extra["nai_studio_facts"]) + "\n"
-        )
+        # No instruction, no label: the facts lead, then the one line that keeps
+        # this report-only turn from calling a tool that would only be refused.
+        facts = "\n".join(notice.message.extra["nai_studio_facts"])
+        self.assertTrue(completion[0].startswith(facts))
+        self.assertIn("这一轮只说明结果，不要再调用工具。", completion[0])
         self.assertNotIn("任务状态", completion[0])
         self.assertTrue(
             all(

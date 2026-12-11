@@ -167,6 +167,8 @@ from .core.tool_discovery import (
 )
 
 PLUGIN_ID = "kira_plugin_nai_studio"
+# 完成通知轮只报告结果；这句话跟在事实后面，不改工具块，缓存前缀不受影响。
+COMPLETION_HINT = "\n\n这一轮只说明结果，不要再调用工具。"
 _UNSET_INPUT = object()
 
 # The counters a connection starts with before it has been tried. ``latency``
@@ -562,6 +564,9 @@ class StudioTool(BaseTool):
 
     async def execute(self, event, **kwargs):
         try:
+            # 完成通知轮只报告结果：工具留在工具块里是为了前缀缓存，不是让人再画一张。
+            if self.plugin.is_completion(event):
+                raise ValueError("这一轮只报告结果，不要再调用工具")
             result = await getattr(self.plugin, self.name)(event, **kwargs)
             if result is None:
                 # 动作没写回包等于用户什么也看不到；当成 bug 报出来，不编一句话顶上。
@@ -1238,6 +1243,7 @@ class NaiStudio(BasePlugin):
         self.services = services if services is not None else Services()
         self.invocations = KiraInvocationAdapter(getattr(ctx, "session_mgr", None))
         self._tool_scope_memory = ScopeMemory()
+        self._completion_tools = {}
         self._tag_lookup = self.services.tag_lookup(enabled=self.tag_lookup_enabled)
         self._ai_upscaler = ai_upscale.Upscaler()
         self.repo = None
@@ -4737,7 +4743,8 @@ class NaiStudio(BasePlugin):
         if self.invocations.is_delegated(event):
             return
         if self.is_completion(event):
-            req.tool_set.remove(*DRAW_TOOLS)
+            self.keep_completion_tools(event, req)
+            self.log_tool_block(event, req, completed=True)
             self.inject_completion(event, req)
             return
         mode, model = self.route(event)
@@ -4751,8 +4758,47 @@ class NaiStudio(BasePlugin):
         tools = self.tools(event)
         for tool in tools:
             req.tool_set.add(tool)
+        self.remember_completion_tools(event, tools)
+        self.log_tool_block(event, req, completed=False)
         if mode in {"explicit", "reply"}:
             logger.info("route=%s model=%s tools=%d", mode, model, len(tools))
+
+    # 记住上一轮发给模型的工具，完成通知轮原样复用：工具块一动，整段前缀缓存就白费。
+    COMPLETION_TOOL_CACHE = 32
+
+    def remember_completion_tools(self, event, tools):
+        """Keep this turn's drawing tools so the notice turn can send the same block."""
+        sid = getattr(event, "sid", None)
+        if not sid:
+            return
+        cache = self._completion_tools
+        cache.pop(sid, None)
+        cache[sid] = tuple(tools)
+        while len(cache) > self.COMPLETION_TOOL_CACHE:
+            cache.pop(next(iter(cache)), None)
+
+    def log_tool_block(self, event, req, *, completed):
+        """每轮记下工具块的名称与顺序：缓存断点只有对比两轮才看得出来。"""
+        names = [tool.name for tool in req.tool_set.tools]
+        cached = self._completion_tools.get(getattr(event, "sid", None))
+        logger.debug(
+            "工具块 完成轮=%s 数量=%d 有记录=%s 名称=%s",
+            completed, len(names), bool(cached), ",".join(names),
+        )
+
+    def keep_completion_tools(self, event, req):
+        """Report-only turn: same tool set as last turn, so the prefix stays cached.
+
+        Nothing can be spent here anyway -- every drawing tool refuses to run on a
+        completion event -- so the only thing dropping them bought was a cold
+        prompt. When no tool set was recorded (new process, another session), fall
+        back to removing them.
+        """
+        cached = self._completion_tools.get(getattr(event, "sid", None))
+        if not cached:
+            req.tool_set.remove(*DRAW_TOOLS)
+            return
+        req.tool_set.add(*cached)
 
     @on.final_result()
     async def clear_tool_scope(self, event, result, *_):
@@ -4768,16 +4814,17 @@ class NaiStudio(BasePlugin):
             facts = extra.get("nai_studio_facts")
             if not facts:
                 continue
+            text = notification_prompt(
+                self.option(
+                    "access",
+                    extra.get("nai_studio_prompt_key", "result_prompt"),
+                    "",
+                ),
+                "\n".join(str(fact) for fact in facts),
+            )
             req.user_prompt.append(
                 Prompt(
-                    notification_prompt(
-                        self.option(
-                            "access",
-                            extra.get("nai_studio_prompt_key", "result_prompt"),
-                            "",
-                        ),
-                        "\n".join(str(fact) for fact in facts),
-                    ),
+                    text + COMPLETION_HINT,
                     name="nai_studio_completion",
                     source=PLUGIN_ID,
                     persist=False,

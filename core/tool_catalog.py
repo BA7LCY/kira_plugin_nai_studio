@@ -37,15 +37,25 @@ class ToolSpec:
 def tool_specs(
     *, enabled, allowlisted, batch, automatic, models,
     extra_effects=False, enhance=False, ai_upscale=False, tag_lookup=False,
+    default_model="",
 ):
     model = {"type": "string", "enum": models}
+    # 不填就按设置里的默认模型来；写明这一点，模型才不会自己挑一个更贵的型号。
+    hint = (
+        f"用户没有点名型号时不要自己挑，这一项留空，插件就用设置里的聊天默认模型"
+        f"（现在是 {default_model}）。"
+        if default_model
+        else "用户没有点名型号时不要自己挑，这一项留空就用设置里的聊天默认模型。"
+    )
     if "nai5m" in models:
         model["description"] = (
             "模型：nai4 是 NAI 4.5 完整版、nai4c 是精选版，nai5 是 NAI 5 完整版、"
             "nai5c 是精选版，nai5m 是 V5 Medium（启动器里叫 Turbo）的快速档："
             "固定 14 步、Euler Ancestral、Heavy 排除预设，负面词、细节生成方式和 "
-            "CFG 修正不会发出去，出图更快、报价也按 14 步算。"
+            "CFG 修正不会发出去，出图更快、报价也按 14 步算。" + hint
         )
+    else:
+        model["description"] = hint
     text = {"type": "string"}
     character = {
         "type": "object",
@@ -709,12 +719,13 @@ def tool_specs(
 @lru_cache(maxsize=16)
 def tool_templates(
     *, enabled, allowlisted, batch, automatic, models, extra_effects, enhance, ai_upscale, tag_lookup=False,
+    default_model="",
 ):
     """按能力复用内部定义；不缓存调用上下文，公开 schema 总会重新投影。"""
     return tuple(tool_specs(
         enabled=enabled, allowlisted=allowlisted, batch=batch, automatic=automatic,
         models=list(models), extra_effects=extra_effects, enhance=enhance, ai_upscale=ai_upscale,
-        tag_lookup=tag_lookup,
+        tag_lookup=tag_lookup, default_model=default_model,
     ))
 
 

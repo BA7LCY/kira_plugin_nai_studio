@@ -643,13 +643,43 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.finish(), timeout=20)
         self.fixture.ctx.send_message_chain.assert_awaited_once()
 
-    async def test_completion_removes_all_paid_drawing_tools(self):
-        incoming = fixtures.event()
-        incoming.messages[-1].extra = {"nai_studio_completion": True}
+    async def test_completion_keeps_the_tool_block_so_the_prefix_stays_cached(self):
+        """通知轮不再摘工具：工具块一动，整段提示前缀的缓存就全部失效。"""
+        normal = fixtures.event()
+        first = LLMRequest(tool_set=ToolSet())
+        for tool in self.plugin.tools(normal):
+            first.tool_set.add(tool)
+        await self.plugin.inject(normal, first, TagSet())
+        before = [tool.name for tool in first.tool_set.tools]
+        self.assertTrue(set(DRAW_TOOLS) & set(before))
+
+        notice = fixtures.event()
+        notice.messages[-1].extra = {
+            "nai_studio_completion": True,
+            "nai_studio_facts": ["第 1 张画好了"],
+        }
+        second = LLMRequest(tool_set=ToolSet())
+        await self.plugin.inject(notice, second, TagSet())
+        self.assertEqual([tool.name for tool in second.tool_set.tools], before)
+
+    async def test_completion_still_refuses_to_spend_money(self):
+        """工具留在工具块里，但通知轮调用只会得到一句拒绝。"""
+        notice = fixtures.event()
+        notice.messages[-1].extra = {"nai_studio_completion": True}
+        tool = StudioTool(self.plugin, "nai_generate", "", {})
+        result = json.loads(await tool.execute(notice, model="nai4"))
+        self.assertEqual(result["状态"], "参数不对")
+        self.assertIn("只报告结果", result["说明"])
+        self.client.generate.assert_not_awaited()
+
+    async def test_completion_without_a_recorded_turn_drops_the_tools(self):
+        """没记到上一轮工具时退回老做法，宁可不给工具也不让缓存规则失灵。"""
+        notice = fixtures.event()
+        notice.messages[-1].extra = {"nai_studio_completion": True}
         request = LLMRequest(tool_set=ToolSet())
         for tool in self.plugin.tools(fixtures.event()):
             request.tool_set.add(tool)
-        await self.plugin.inject(incoming, request, TagSet())
+        await self.plugin.inject(notice, request, TagSet())
         self.assertFalse(set(DRAW_TOOLS) & {tool.name for tool in request.tool_set.tools})
 
     async def test_nai_turns_add_no_hidden_reply_prompt(self):
