@@ -157,9 +157,9 @@ from .core.tool_discovery import (
     ScopeMemory,
     ToolScope,
     alternative_actions,
+    field_guide,
     infer_scope,
     normalize_types,
-    operation_spec,
     prepare_scope,
     project_spec,
     reject_identity_fields,
@@ -613,7 +613,7 @@ class StudioTool(BaseTool):
 
 
 class NaiTool(StudioTool):
-    """仍用一个入口，只展示本轮已准备的动作和字段。"""
+    """固定的短入口；本轮动作字段通过 prepare 返回，执行时复检。"""
 
     def __init__(
         self, plugin, spec, *, catalog=(), scope=None, scope_text=None,
@@ -628,7 +628,7 @@ class NaiTool(StudioTool):
         self._scope_context, self._nai_schema = scope_context, None
 
     def get_schema(self):
-        # Kira 在轮开始保存这个字典；同轮加载后原位更新，下一步无需重走宿主钩子。
+        # Kira 在轮开始保存工具快照；原位复用固定字典，不靠重走宿主钩子。
         schema = super().get_schema()
         if self._nai_schema is None:
             self._nai_schema = schema
@@ -642,15 +642,18 @@ class NaiTool(StudioTool):
         catalog = tuple(item for item in self.catalog if item.name != "nai_ai_upscale")
         scope = infer_scope(task, active=True)
         return NaiTool(
-            self.plugin, project_spec(catalog, scope),
+            self.plugin, project_spec(catalog),
             catalog=catalog, scope=scope, scope_text=task, input_text=task,
         )
 
-    def refresh_schema(self, live):
-        self.description, self.parameters = live.description, live.parameters
+    def refresh_state(self, live):
+        """换成这次调用真正可用的动作与参数组；对外的工具定义保持固定。
+
+        以前这里把展开后的定义换进工具，模型请求的工具块跟着变，缓存断在那里。
+        现在字段只经 prepare 的返回文本交给模型，工具块一个字节都不动。
+        """
         self.parts, self.catalog, self.scope = live.parts, live.catalog, live.scope
         self.input_text = live.input_text
-        self.get_schema()
 
     @staticmethod
     def needed_groups(action, payload):
@@ -719,7 +722,7 @@ class NaiTool(StudioTool):
         given = kwargs.get("model")
         if not isinstance(given, str) or not given.strip():
             return
-        if kwargs.get("recall") or kwargs.get("inherit"):
+        if kwargs.get("recall") is True or kwargs.get("inherit") is True:
             return
         default = self.plugin.option("access", "default_family", "nai4")
         mentioned = named_family(live.input_text)
@@ -750,8 +753,7 @@ class NaiTool(StudioTool):
             self._scope_context = context
             # 配置、权限和可信输入每次重读，不靠旧工具对象或模型传入的上下文。
             live = self.plugin.tools(event, scope_text=self.scope_text)[0]
-            self.refresh_schema(live)
-            self.settle_model(event, kwargs, live)
+            self.refresh_state(live)
             action = kwargs.pop("action", "")
             if not isinstance(action, str):
                 raise ValueError("action 要是操作名")
@@ -760,23 +762,34 @@ class NaiTool(StudioTool):
                 scope = prepare_scope(kwargs, live.catalog, live.scope)
                 self.plugin._tool_scope_memory.put(context, live.input_text, scope)
                 live = self.plugin.tools(event, scope_text=self.scope_text)[0]
-                self.refresh_schema(live)
+                self.refresh_state(live)
                 prepared = kwargs.get("operation")
                 prepared = prepared.strip().lower() if isinstance(prepared, str) and prepared.strip() else scope.operation
-                fields = operation_spec(
-                    next(item for item in live.catalog if item.name == "nai_" + prepared),
-                    scope.for_action(prepared),
-                ).properties
+                target = next((item for item in live.catalog if item.name == "nai_" + prepared), None)
+                if target is None:
+                    raise ValueError("这个操作当前未提供：" + prepared)
                 return json.dumps({
                     "状态": "已准备", "操作": prepared, "已加载": sorted(scope.operations),
-                    "参数组": sorted(scope.features), "字段": list(fields),
-                    "说明": "本次只加载定义，没有提交或出图；下一步按这个动作的定义调用。",
+                    "参数组": sorted(scope.features), "字段": field_guide(target, scope.for_action(prepared)),
+                    "说明": "这一步只给字段说明，没有提交或出图；下一步把参数放进 params 调用。",
                 }, ensure_ascii=False)
+            params = kwargs.pop("params", None)
+            if params is not None:
+                if isinstance(params, str):
+                    try:
+                        params = json.loads(params)
+                    except ValueError:
+                        raise ValueError("params 要是对象，不是文本")
+                if not isinstance(params, dict):
+                    raise ValueError("params 要是对象")
+                # 平铺写的字段优先；params 只是给「照字段表填」的一条正经通道。
+                kwargs = {**params, **kwargs}
+                reject_identity_fields(kwargs)
             auto_loaded = self.autoload_scope(action, kwargs, live)
             if auto_loaded is not None:
                 self.plugin._tool_scope_memory.put(context, live.input_text, auto_loaded)
                 live = self.plugin.tools(event, scope_text=self.scope_text)[0]
-                self.refresh_schema(live)
+                self.refresh_state(live)
             if live.scope.preview_only:
                 if action in IMAGE_OPERATIONS:
                     # 显式传的 preview 优先；没传才按这轮只预览处理。
@@ -787,8 +800,9 @@ class NaiTool(StudioTool):
             if refusal is not None:
                 return refusal
             corrections = normalize_types(action, kwargs, live.catalog, live.scope)
+            # 两条参数通道都先校正布尔值，再按设置与用户点名确定型号。
+            self.settle_model(event, kwargs, live)
             validate_call(action, kwargs, live.catalog, live.scope)
-            self.refresh_schema(live)
         except PreparedLimitError as exc:
             facts = dict(exc.facts)
             if corrections:
@@ -1503,7 +1517,7 @@ class NaiStudio(BasePlugin):
             tag_lookup=self.tag_lookup_enabled(),
             default_model=self.option("access", "default_family", "nai4"),
         )
-        spec = project_spec(specs, ToolScope())
+        spec = project_spec(specs)
         tool = NaiTool(self, spec, catalog=specs)
         manager.register_tool(
             name=spec.name,
@@ -4716,12 +4730,12 @@ class NaiStudio(BasePlugin):
             enhance=bool(self.option("access", "enhance", False)),
             tag_lookup=self.tag_lookup_enabled(),
             default_model=self.option("access", "default_family", "nai4"),
+            # 只看设置，不看这一轮说的话：工具定义一变，系统提示里的整块清单就变。
             ai_upscale=context.source == "direct"
-            and self.option("ai_upscale", "enabled", False) is True
-            and ai_upscale.requested(self._upscale_text(event)),
+            and self.option("ai_upscale", "enabled", False) is True,
         )
         return [NaiTool(
-            self, project_spec(specs, scope), catalog=specs, scope=scope,
+            self, project_spec(specs), catalog=specs, scope=scope,
             scope_text=scope_text, input_text=text, scope_context=context,
         )]
 
@@ -4766,38 +4780,63 @@ class NaiStudio(BasePlugin):
             return "reply", model
         return "silent", model
 
-    # 只有用户自己点名 nai，或者回复插件发过的消息，这一轮才把绘图工具交出去。
-    TOOL_MODES = frozenset({"explicit", "reply"})
+    # 工具定义固定、每轮都挂着，模型请求的工具块不再随 scope 变化。要不要真的
+    # 画图由模型按用户的话判断，执行层再按权限和本轮意图把关。
 
-    def wants_tools(self, mode):
-        """这一轮该不该把绘图工具交给模型。"""
-        return mode in self.TOOL_MODES
+    def offers_tools(self, event):
+        """这一轮该不该把绘图工具交给模型；只看能力和配置，不看措辞。"""
+        mode = self.option("access", "mode", "nai5_allowlist")
+        return not (mode == "allowlist" and not self.allowlisted(event))
 
     def drop_tools(self, req):
         """把本插件的工具从这一轮的请求里收回来。"""
         req.tool_set.remove(*DRAW_TOOLS)
 
+    def place_tools(self, req, tools):
+        """把自家工具放回工具块最前面，同名的旧实例丢掉。
+
+        注入和最后刷新两处都走这一个函数：不同宿主版本、不同插件上调用的先后
+        不一样，只有位置固定，工具块才每次都一样。
+        """
+        names = {tool.name for tool in tools}
+        kept = [tool for tool in req.tool_set.tools if tool.name not in names]
+        req.tool_set.tools = [*tools, *kept]
+
+    # 每轮一句意图提示，追加到用户消息末尾：这一段本来就每轮不同，放在前面才坏事。
+    TURN_HINTS = {
+        "explicit": "这一轮用户点名了 NAI（型号 {model}）：要画图、改图、处理图片或管理图库就直接用 nai 工具，参数拿不准先 prepare。",
+        "reply": "这一轮用户回复的是本插件发的消息：要接着画、改这张图或换个尺寸就用 nai 工具。",
+        "silent": "这一轮用户没有点名 NAI：只有确实要画图、改图、处理图片或管理图库时才用 nai 工具，闲聊不要调用。",
+        "optout": "用户这一轮说不要用 NAI：不要调用 nai 工具。",
+    }
+
+    def inject_turn_hint(self, req, mode, model):
+        """把本轮意图放在用户消息末尾，省得靠工具定义随轮次变来暗示。"""
+        template = self.TURN_HINTS.get(mode)
+        if not template:
+            return
+        req.user_prompt.append(
+            Prompt(
+                template.format(model=model),
+                name="nai_studio_turn",
+                source=PLUGIN_ID,
+                persist=False,
+            )
+        )
+
     @on.llm_request(priority=Priority.LOW)
     async def ensure_tools(self, event, req, tag_set, *_):
-        """最后刷新本轮投影；可信子代理保留自己继承的独立工具。"""
+        """最后刷新固定工具块；可信子代理保留自己继承的独立工具。"""
         if self.invocations.is_delegated(event):
             return
         if self.is_completion(event):
             return
-        mode, model = self.route(event)
-        if not self.wants_tools(mode):
+        if not self.offers_tools(event):
             self.drop_tools(req)
-            if mode != "silent":
-                logger.debug("本轮不给绘图工具 route=%s model=%s", mode, model)
-            return
-        if not self.allows(event, model):
-            self.drop_tools(req)
-            logger.debug("本轮不给绘图工具 route=%s model=%s", mode, model)
+            logger.debug("本轮不给绘图工具 白名单模式下未授权")
             return
         tools = self.tools(event)
-        names = [tool.name for tool in tools]
-        kept = [tool for tool in req.tool_set.tools if tool.name not in names]
-        req.tool_set.tools = [*tools, *kept]
+        self.place_tools(req, tools)
         # 记下这一轮真正发出去的工具顺序：通知轮要原样再发一次，顺序变了缓存照样断。
         self.remember_completion_tools(event, tools, [tool.name for tool in req.tool_set.tools])
 
@@ -4815,20 +4854,16 @@ class NaiStudio(BasePlugin):
             self.inject_completion(event, req)
             return
         mode, model = self.route(event)
-        if not self.wants_tools(mode):
+        if not self.offers_tools(event):
             self.drop_tools(req)
-            if mode != "silent":
-                logger.debug("route=%s model=%s tools=0", mode, model)
-            return
-        if not self.allows(event, model):
-            logger.debug("本轮模型不在可选范围，不提供绘图工具 model=%s", model)
+            logger.debug("白名单模式下未授权，本轮不给绘图工具")
             return
         tools = self.tools(event)
-        for tool in tools:
-            req.tool_set.add(tool)
-        self.remember_completion_tools(event, tools)
+        self.place_tools(req, tools)
+        self.remember_completion_tools(event, tools, [tool.name for tool in req.tool_set.tools])
+        self.inject_turn_hint(req, mode, model)
         self.log_tool_block(event, req, completed=False)
-        if mode in {"explicit", "reply"}:
+        if mode != "silent":
             logger.info("route=%s model=%s tools=%d", mode, model, len(tools))
 
     # 记住上一轮发给模型的工具，完成通知轮原样复用：工具块一动，整段前缀缓存就白费。
@@ -4937,11 +4972,13 @@ class NaiStudio(BasePlugin):
         completion event -- so the only thing dropping them bought was a cold
         prompt. 上一轮 ensure_tools 把这些工具排在工具块最前面，这里必须按同样的
         位置放回去：tool_set.add() 会把同名工具挪到末尾，工具块一移位，后面整段
-        提示前缀的缓存照样白费。没记到上一轮时退回老做法，宁可不给工具。
+        提示前缀的缓存照样白费。
         """
         cached = self._completion_tools.get(getattr(event, "sid", None))
         if not cached:
-            req.tool_set.remove(*DRAW_TOOLS)
+            # 没记到上一轮（插件刚加载或换了会话）就用当前这份固定定义补回；
+            # 摘掉再挂上都会改模型请求中的工具块。
+            self.place_tools(req, self.tools(event))
             return
         ours, order = cached
         mine = {tool.name: tool for tool in ours}

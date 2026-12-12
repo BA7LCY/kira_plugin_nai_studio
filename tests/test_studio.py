@@ -731,7 +731,16 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         batch = self.images_event(PNG, text="请给这张图做 AI 超分 2 倍")
         self.assertNotIn("ai_upscale", self.plugin.tools(batch)[0].parts)
         run = self.stub_ai_upscale()
-        self.assertNotIn("ai_upscale", self.plugin.tools(event(text="介绍 AI 超分"))[0].parts)
+        plain = event(text="介绍 AI 超分")
+        plain_tool = self.plugin.tools(plain)[0]
+        self.assertIn("ai_upscale", plain_tool.parts)
+        plain_reply = await plain_tool.execute(plain, action="ai_upscale", factor=2)
+        self.assertEqual(plain_reply["状态"], "参数不对")
+        self.assertIn("明确说", plain_reply["说明"])
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        run.assert_not_awaited()
+        self.plugin.client.generate.assert_not_awaited()
+        self.ctx.send_message_chain.assert_not_awaited()
         tool = self.plugin.tools(batch)[0]
         self.assertIn("ai_upscale", tool.parts)
         prepared = await tool.execute(batch, action="prepare", operation="ai_upscale")
@@ -1774,20 +1783,24 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs()[0]["state"], "send_uncertain")
         self.plugin.client.generate.assert_awaited_once()
 
-    async def test_a_turn_without_nai_gets_no_drawing_tools(self):
-        """没说 nai、也没回复插件消息：这一轮连入口工具都不给。"""
+    async def test_a_turn_without_nai_gets_the_fixed_tools_and_a_turn_hint(self):
+        """没点名也挂同一份小定义；意图只写用户消息末尾，不进系统提示。"""
         tags = TagSet()
         request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
         await self.plugin.inject(event(text="正常说一句"), request, tags)
         self.assertIsNone(tags.get("img"))
-        self.assertFalse({tool.name for tool in request.tool_set.tools} & set(main_module.DRAW_TOOLS))
+        self.assertEqual({tool.name for tool in request.tool_set.tools}, {"nai"})
         names = {prompt.name for prompt in request.system_prompt}
         self.assertNotIn("nai_studio_tools", names, "generic turns get no drawing nudge")
         self.assertNotIn("nai_studio", names)
+        hints = [prompt for prompt in request.user_prompt if prompt.name == "nai_studio_turn"]
+        self.assertEqual(len(hints), 1)
+        self.assertFalse(hints[0].persist)
+        self.assertIn("没有点名", hints[0].content)
 
         request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
         await self.plugin.ensure_tools(event(text="正常说一句"), request, TagSet())
-        self.assertFalse({tool.name for tool in request.tool_set.tools} & set(main_module.DRAW_TOOLS))
+        self.assertEqual({tool.name for tool in request.tool_set.tools}, {"nai"})
 
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(event(text="用nai画一只猫"), request, TagSet())
@@ -1800,6 +1813,9 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             ],
             "an explicit nai turn gets no hidden prompt either",
         )
+        hints = [prompt for prompt in request.user_prompt if prompt.name == "nai_studio_turn"]
+        self.assertEqual(len(hints), 1)
+        self.assertIn("点名了 NAI", hints[0].content)
 
     async def test_named_preset_never_becomes_a_prompt(self):
         document = self.plugin.repo.presets()
@@ -2046,7 +2062,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
     async def test_nai5_without_allowlist_is_not_downgraded(self):
         tool = self.plugin.tools(event())[0]
         self.assertEqual(
-            tool.parameters["properties"]["model"]["enum"], ["nai4", "nai4c"]
+            tool.parts["generate"].properties["model"]["enum"], ["nai4", "nai4c"]
         )
         with self.assertRaises(ValueError) as caught:
             await self.plugin.nai_generate(event(), "a tree", model="nai5")

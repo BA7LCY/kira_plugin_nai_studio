@@ -745,15 +745,17 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("只报告结果", result["说明"])
         self.client.generate.assert_not_awaited()
 
-    async def test_completion_without_a_recorded_turn_drops_the_tools(self):
-        """没记到上一轮工具时退回老做法，宁可不给工具也不让缓存规则失灵。"""
+    async def test_completion_without_a_recorded_turn_places_the_fixed_tools(self):
+        """没记到上一轮工具时放回本轮固定工具，工具块和普通轮一致、位置在最前。"""
         notice = fixtures.event()
         notice.messages[-1].extra = {"nai_studio_completion": True}
         request = LLMRequest(tool_set=ToolSet())
         for tool in self.plugin.tools(fixtures.event()):
             request.tool_set.add(tool)
         await self.plugin.inject(notice, request, TagSet())
-        self.assertFalse(set(DRAW_TOOLS) & {tool.name for tool in request.tool_set.tools})
+        names = [tool.name for tool in request.tool_set.tools]
+        self.assertEqual(names[0], "nai")
+        self.assertEqual(set(DRAW_TOOLS) & set(names), {"nai"})
 
     async def test_nai_turns_add_no_hidden_reply_prompt(self):
         """A turn gets tools and tags, never reply text hidden in the plugin."""

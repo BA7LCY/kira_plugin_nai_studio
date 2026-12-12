@@ -416,14 +416,14 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(infer_scope(text, active=True).operation, action)
 
-    async def test_named_lookup_uses_minimal_schema_and_never_enqueues_drawing(self):
+    async def test_named_lookup_uses_fixed_schema_and_never_enqueues_drawing(self):
         event = fixtures.event(user="alice", text="用 NAI 查一下标签 orange_cat")
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(event, request, TagSet())
         tool = request.tool_set.get("nai")
         fields = tool.get_schema()["parameters"]["properties"]
-        self.assertEqual(fields["action"]["enum"], ["prepare", "tags"])
-        self.assertEqual(set(fields) - {"action", "operation", "features", "effect_name"}, {"tag", "match"})
+        self.assertEqual(fields["action"]["enum"], ["prepare", *sorted(tool.parts)])
+        self.assertEqual(set(fields), {"action", "operation", "features", "effect_name", "params"})
         result = json.loads(await tool.execute(event, action="tags", tag="orange_cat"))
         self.assertEqual(result["状态"], "找到了")
         self.assertEqual(result["标签"][0]["标签"], "orange_cat")
@@ -437,7 +437,10 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(event, request, TagSet())
         tool = request.tool_set.get("nai")
-        self.assertEqual(tool.get_schema()["parameters"]["properties"]["action"]["enum"], ["prepare", "tags"])
+        self.assertEqual(
+            tool.get_schema()["parameters"]["properties"]["action"]["enum"],
+            ["prepare", *sorted(tool.parts)],
+        )
         for tag in ("orange_cat", "rain", "o_o"):
             result = json.loads(await tool.execute(event, action="tags", tag=tag))
             self.assertEqual(result["标签"][0]["标签"], tag)
@@ -445,21 +448,27 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs(), [])
         self.plugin.client.generate.assert_not_awaited()
 
-    async def test_prepare_does_not_query_and_off_removes_the_action_from_stale_tools(self):
+    async def test_prepare_does_not_query_and_stale_tools_recheck_the_switch(self):
         event = fixtures.event(user="alice", text="帮我看看这个标签")
         tool = self.plugin.tools(event)[0]
         fields = tool.get_schema()["parameters"]["properties"]
         self.assertNotIn("tag", fields)
         self.assertIn("tags", fields["operation"]["enum"])
         reply = json.loads(await tool.execute(event, action="prepare", operation="tags"))
-        self.assertEqual(reply["字段"], ["tag", "match"])
+        self.assertEqual([item["字段"] for item in reply["字段"]], ["tag", "match"])
+        self.assertTrue(reply["字段"][0]["必填"])
+        self.assertEqual(reply["字段"][1]["可选值"], ["exact", "fuzzy"])
+        schema_before = json.dumps(tool.get_schema(), sort_keys=True)
         self.fetch.assert_not_awaited()
         self.plugin.plugin_cfg["access"]["tag_lookup"] = False
         self.assertIn(
             "unknown_action",
             json.dumps(await tool.execute(event, action="tags", tag="orange_cat"), ensure_ascii=False),
         )
-        self.assertNotIn("tags", tool.get_schema()["parameters"]["properties"]["operation"]["enum"])
+        self.assertEqual(json.dumps(tool.get_schema(), sort_keys=True), schema_before)
+        self.assertNotIn(
+            "tags", self.plugin.tools(event)[0].get_schema()["parameters"]["properties"]["operation"]["enum"]
+        )
         self.assertIn("未提供", await tool.execute(event, action="prepare", operation="tags"))
         self.assertEqual(json.loads(await self.plugin.nai_tags(event, "orange_cat"))["状态"], "查标签已关闭")
         self.fetch.assert_not_awaited()
@@ -477,7 +486,8 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         event = fixtures.event(user="alice", text="先预览，用 NAI 画一只猫，不用查标签")
         tool = self.plugin.tools(event)[0]
         fields = tool.get_schema()["parameters"]["properties"]
-        self.assertEqual(fields["action"]["enum"], ["prepare", "generate"])
+        self.assertEqual(fields["action"]["enum"], ["prepare", *sorted(tool.parts)])
+        self.assertIn("params", fields)
         self.assertNotIn("tag", fields)
         result = json.loads(await tool.execute(event, action="generate", prompt="cat"))
         self.assertEqual(result["状态"], "预览")

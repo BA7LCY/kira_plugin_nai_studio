@@ -6,7 +6,7 @@
 
 聊天里说句话就出图 · 网页里管预设和图库
 
-[![version](https://img.shields.io/badge/version-1.0.2-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
+[![version](https://img.shields.io/badge/version-1.0.3-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
 [![Kira](https://img.shields.io/badge/Kira-%E2%89%A53.0.2-3d7fbf)](https://github.com/BA7LCY/kira_plugin_nai_studio)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](https://www.python.org/)
 [![license](https://img.shields.io/badge/license-GPL--3.0-9aa0a6)](https://github.com/BA7LCY/kira_plugin_nai_studio/blob/main/LICENSE)
@@ -211,9 +211,10 @@
 <details>
 <summary>AI 怎么选择 NAI 工具</summary>
 
-- 插件启用时，平时只显示一个短 NAI 入口，不把整套参数塞进每轮对话。你点名 NAI 或 NovelAI 时，优先展示这条需求对应的动作；没点名时，AI 也能按图像需求选择它。
-- 需要其他动作或更多参数时，工具用 `action=prepare` 加载操作及参数组，再按新定义调用。`prepare` 只展开定义，不保存会话方案、不提交任务，也不出图。
-- 生成、改图、精准参考、图片工具、完整方案等原有能力仍在；没展开的字段不能直接执行。每次调用都重查真实用户的当前权限。
+- 在当前权限允许的前提下，插件每轮都提供同一份短 `nai` 入口，不把整套参数塞进工具定义。闲聊、点名画图和出图完成通知不会因为 NAI 定义或位置变化打断缓存；闲聊时不应调用，完成通知轮也不能再次出图。
+- 参数拿不准时，用 `action=prepare` 查看操作和参数组的字段表，包含嵌套对象、数组元素及数值约束。随后将参数放在 `params` 对象里，或直接平铺在调用参数里；两种同时写时平铺字段优先。`prepare` 只返回说明，不改变工具定义、不保存方案、不提交任务，也不出图。
+- 生成、改图、精准参考、图片工具、完整方案等原有能力仍在。直接调用时会自动补加载实际用到的动作和参数组，但仍逐项校验字段，并重查真实用户的当前权限；缺图、越权或未知字段不会绕过检查。
+- 这里稳定的是 NAI 自己的工具定义和挂载方式；其他插件的工具、系统提示或权限配置改变，仍会影响缓存。本插件不会冻结或伪造别家的工具。
 - 加载范围只在当前用户这轮生效，结束后清掉。子代理独立准备，不继承父会话已经展开的字段；不能用模型参数传入用户身份或收图目标。
 
 </details>

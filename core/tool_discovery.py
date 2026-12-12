@@ -60,8 +60,9 @@ FORBIDDEN_FIELDS = frozenset(
     }
 )
 ENTRY_DESCRIPTION = (
-    "NovelAI 生图、改图、参考、预览及图库管理。按用户的图像需求选用；"
-    "prepare 只加载动作和参数，再按新定义执行，不出图。"
+    "NovelAI 生图、改图、参考、预览及图库管理。只有用户这轮要画图、改图、处理图片或管理图库时"
+    "才调用，普通聊天不要调用。参数放 params，键名照 prepare 返回的字段；也可以直接平铺在"
+    "调用参数里。prepare 只返回字段说明，不提交、不出图。"
     "常见说法对应动作：模糊查词 tags，取角色 characters_from，查参数 inspect，"
     "拿图当底图 generate 的 image，试画画风 sample，放大 upscale，"
     "AI 超分 ai_upscale，处理现成图 augment。"
@@ -492,46 +493,90 @@ def operation_spec(spec, scope):
     )
 
 
-def project_spec(specs, scope):
+def project_spec(specs):
+    """投影成唯一的入口工具：一份与轮次无关的固定定义。
+
+    Kira 把工具定义作为 request.tools 独立传递，而不是拼入系统提示文本；
+    模型的请求前缀仍包含这块定义，按 scope 改字节照样会断缓存。这里只留
+    固定的装载字段，动作参数走 params，字段说明仅由 prepare 返回。
+    """
     available = source_specs(specs)
-    operations = [name for name in sorted(scope.operations) if name in available]
-    if not operations:
-        scope = replace(scope, operations=frozenset(), effect="", features=frozenset())
+    operations = sorted(available)
     properties = {
         "action": {
             "type": "string",
             "enum": ["prepare"] + operations,
+            "description": "动作名；参数拿不准就先 prepare 看字段。",
         },
         "operation": {
             "type": "string",
-            "enum": list(available),
-            "description": "仅 prepare：选择要加载的动作。",
+            "enum": operations,
+            "description": "仅 prepare：要查看哪个动作的字段。",
         },
         "features": {
             "type": "array",
             "items": {"type": "string", "enum": [*FEATURE_FIELDS, "all"]},
             "maxItems": len(FEATURE_FIELDS) + 1,
-            "description": "仅 prepare：追加参数组；all 完整展开。",
+            "description": "仅 prepare 画图或改图：顺带展开哪些参数组；all 全展开。",
+        },
+        "params": {
+            "type": "object",
+            "additionalProperties": True,
+            "description": "动作参数放这里，键名照 prepare 返回的字段；也可以直接平铺在调用参数里。",
         },
     }
     if "augment" in available:
         properties["effect_name"] = {
             "type": "string",
             "enum": list(available["augment"].properties["effect"]["enum"]),
-            "description": "仅 prepare augment：可只加载这一种图片工具。",
+            "description": "仅 prepare augment：只看这一种图片工具。",
         }
     description = ENTRY_DESCRIPTION
     if "tags" in available:
         description += " 查 Danbooru 标签用 tags。"
-    if operations:
-        selected = [operation_spec(available[name], scope.for_action(name)) for name in operations]
-        for item in selected:
-            properties.update(item.properties)
-        description = (
-            "；".join(item.description for item in selected)
-            + " 需要其它动作或字段先 prepare，准备不出图。"
-        )
     return ToolSpec("nai", description, properties, ("action",))
+
+
+def _described_rules(rule, original):
+    """保留投影后的验证结构，只从原目录补回子字段说明。"""
+    if isinstance(rule, dict):
+        source = original if isinstance(original, dict) else {}
+        result = {key: _described_rules(value, source.get(key)) for key, value in rule.items()}
+        description = source.get("description")
+        if "description" not in result and isinstance(description, str):
+            result["description"] = description if len(description) <= 240 else description[:237] + "…"
+        return result
+    if isinstance(rule, list):
+        source = original if isinstance(original, list) else []
+        return [
+            _described_rules(value, source[index] if index < len(source) else None)
+            for index, value in enumerate(rule)
+        ]
+    return rule
+
+
+def field_guide(spec, scope):
+    """prepare 返回完整字段规则；这些说明不进入固定工具定义。"""
+    selected = operation_spec(spec, scope)
+    guide = []
+    for name, rule in selected.properties.items():
+        rule = _described_rules(rule, spec.properties.get(name))
+        item = {"字段": name}
+        kind = rule.get("type")
+        if kind:
+            item["类型"] = kind
+        if name in selected.required:
+            item["必填"] = True
+        description = str(rule.get("description") or "")
+        if description:
+            item["说明"] = description if len(description) <= 120 else description[:117] + "…"
+        if "enum" in rule:
+            item["可选值"] = rule["enum"]
+        constraints = {key: value for key, value in rule.items() if key not in {"type", "description", "enum"}}
+        if constraints:
+            item["规则"] = constraints
+        guide.append(item)
+    return guide
 
 
 def reject_identity_fields(value):

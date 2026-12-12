@@ -7,7 +7,7 @@ import unittest
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import test_kira_invocation as delegation
 import test_studio as fixtures
@@ -18,14 +18,19 @@ from core.agent.im_tool_executor import IMToolExecutor
 from core.agent.message import OpenAIMessage
 from core.agent.subagent_executor import SubAgentExecutionContext, SubAgentToolExecutor
 from core.agent.tool import ToolSet
+from core.prompt_manager import PromptManager
 from core.provider import LLMRequest, LLMResponse
 from core.tag import TagSet
+from core.workflow.src.im.context import IMBatchContext
+from core.workflow.src.im.stages.assemble import AssembleRequestStage
+from core.workflow.src.im.stages.request import BuildRequestStage
 from kira_plugin_nai_studio.core.invocation import CallerIdentity, DeliveryTarget, InvocationContext
 from kira_plugin_nai_studio.core.tool_catalog import tool_specs, tool_templates
 from kira_plugin_nai_studio.core.tool_discovery import (
     FEATURE_FIELDS,
     ScopeMemory,
     ToolScope,
+    field_guide,
     infer_scope,
     operation_spec,
     prepare_scope,
@@ -55,13 +60,12 @@ def test_shared_templates_do_not_share_exposed_parameters():
                    models=("nai4", "nai5"), extra_effects=False, enhance=False, ai_upscale=False)
     templates = tool_templates(**options)
     assert tool_templates(**options) is templates
-    scope = infer_scope("NAI 生图", active=True)
-    spec = project_spec(templates, scope)
+    spec = project_spec(templates)
     first = StudioTool(None, spec.name, spec.description, spec.properties, spec.required).get_schema()
-    first["parameters"]["properties"]["model"]["enum"].append("伪造权限")
-    fresh = project_spec(templates, scope)
+    first["parameters"]["properties"]["action"]["enum"].append("伪造权限")
+    fresh = project_spec(templates)
     second = StudioTool(None, fresh.name, fresh.description, fresh.properties, fresh.required).get_schema()
-    assert "伪造权限" not in second["parameters"]["properties"]["model"]["enum"]
+    assert "伪造权限" not in second["parameters"]["properties"]["action"]["enum"]
     assert tool_templates(**{**options, "models": ("nai4",)}) is not templates
     assert not any(x.name == "nai_ai_upscale" for x in templates)
     assert any(x.name == "nai_ai_upscale" for x in tool_templates(**{**options, "ai_upscale": True}))
@@ -82,11 +86,13 @@ class DiscoveryProjectionTests(unittest.TestCase):
         self.specs = catalog()
         self.source = source_specs(self.specs)
 
-    def test_unmentioned_turn_only_has_prepare_and_no_drawing_fields(self):
-        spec = project_spec(self.specs, infer_scope("正常聊一句", active=False))
-        self.assertEqual(spec.properties["action"]["enum"], ["prepare"])
+    def test_unmentioned_turn_gets_the_same_fixed_definition(self):
+        """普通聊天轮和出图轮拿到的是同一份定义，只有执行时的字段校验不同。"""
+        spec = project_spec(self.specs)
+        self.assertEqual(set(spec.properties["action"]["enum"]), {"prepare", *self.source})
         self.assertNotIn("prompt", spec.properties)
         self.assertNotIn("director", spec.properties)
+        self.assertIn("params", spec.properties)
         self.assertEqual(set(spec.properties["operation"]["enum"]), set(self.source))
         self.assertNotIn("备用", spec.description)
         self.assertNotIn("Danbooru", spec.description)
@@ -94,32 +100,29 @@ class DiscoveryProjectionTests(unittest.TestCase):
     def test_unmentioned_turn_names_danbooru_and_still_only_prepares(self):
         specs = catalog(tag_lookup=True)
         self.assertIn("tags", source_specs(specs))
-        scope = infer_scope(
-            "帮我查一下这几个词在 Danbooru 上有没有：silver hair, ahoge", active=False
-        )
-        spec = project_spec(specs, scope)
-        self.assertEqual(spec.properties["action"]["enum"], ["prepare"])
+        spec = project_spec(specs)
+        self.assertIn("prepare", spec.properties["action"]["enum"])
         self.assertIn("Danbooru", spec.description)
         self.assertIn("tags", spec.properties["operation"]["enum"])
 
-    def test_named_generation_has_core_but_no_unrequested_groups(self):
+    def test_named_generation_does_not_narrow_the_visible_definition(self):
+        """动作名全给、字段不进定义：这一轮的 scope 只决定执行时校验哪些字段。"""
         scope = infer_scope("用 NAI 画一张两个人的图", active=True)
-        spec = project_spec(self.specs, scope)
+        spec = project_spec(self.specs)
         self.assertEqual(scope.operation, "generate")
-        self.assertEqual(spec.properties["action"]["enum"], ["prepare", "generate"])
-        self.assertIn("characters", spec.properties)
-        self.assertNotIn("steps", spec.properties)
-        self.assertNotIn("director", spec.properties)
-        self.assertNotIn("recipe", spec.properties)
+        self.assertIn("generate", spec.properties["action"]["enum"])
+        self.assertNotIn("characters", spec.properties)
+        selected = operation_spec(self.source["generate"], scope.for_action("generate"))
+        self.assertIn("characters", selected.properties)
+        self.assertNotIn("steps", selected.properties)
+        self.assertNotIn("references", selected.properties)
 
     def test_named_short_generation_terms_load_without_prepare(self):
         for text in ("用 NAI 生图：成年人物肖像", "用 NovelAI 绘图", "NAI 生图"):
             with self.subTest(text=text):
                 scope = infer_scope(text, active=True)
                 self.assertEqual(scope.operation, "generate")
-                self.assertIn(
-                    "generate", project_spec(self.specs, scope).properties["action"]["enum"]
-                )
+                self.assertIn("generate", project_spec(self.specs).properties["action"]["enum"])
 
     def test_named_requested_groups_are_present_without_management_misclassification(self):
         for text in ("用 nai5 的画风和精准参考画一张", "draw with preset and fragments using NAI"):
@@ -129,7 +132,8 @@ class DiscoveryProjectionTests(unittest.TestCase):
                 self.assertIn("preset", scope.features)
         scope = infer_scope("用 nai5 精准参考画一张，18 步，CFG 4", active=True)
         self.assertTrue({"director", "sampling"} <= scope.features)
-        self.assertIn("references", project_spec(self.specs, scope).properties)
+        selected = operation_spec(self.source["generate"], scope.for_action("generate"))
+        self.assertIn("references", selected.properties)
 
     def test_english_fields_and_tag_substrings_do_not_become_operations(self):
         for text in (
@@ -151,7 +155,8 @@ class DiscoveryProjectionTests(unittest.TestCase):
         scope = infer_scope("用 NAI 画一张，18 步", active=True)
         self.assertEqual(scope.operation, "generate")
         self.assertIn("sampling", scope.features)
-        self.assertIn("steps", project_spec(self.specs, scope).properties)
+        selected = operation_spec(self.source["generate"], scope.for_action("generate"))
+        self.assertIn("steps", selected.properties)
 
     def test_help_does_not_load_a_paid_operation_even_when_it_names_an_effect(self):
         for text in ("NAI 怎么用来去背景", "介绍一下 NAI 的生图功能", "NAI 工具定义有哪些功能"):
@@ -189,7 +194,9 @@ class DiscoveryProjectionTests(unittest.TestCase):
                 self.assertTrue(scope.preview_only)
                 ready = prepare_scope({"operation": "generate"}, self.specs, scope)
                 self.assertTrue(ready.preview_only)
-                preview_enum = project_spec(self.specs, ready).properties["preview"]["enum"]
+                preview_enum = operation_spec(
+                    self.source["generate"], ready.for_action("generate")
+                ).properties["preview"]["enum"]
                 self.assertIn(True, preview_enum)
                 self.assertIn(False, preview_enum)
         self.assertFalse(infer_scope("不要预览，直接用 NAI 画一张", active=True).preview_only)
@@ -210,7 +217,10 @@ class DiscoveryProjectionTests(unittest.TestCase):
         self.assertEqual(second.features, frozenset({"director", "sampling"}))
         other = prepare_scope({"operation": "status"}, self.specs, second)
         self.assertFalse(other.features)
-        self.assertNotIn("director", project_spec(self.specs, other).properties)
+        self.assertNotIn(
+            "references",
+            operation_spec(self.source["generate"], other.for_action("generate")).properties,
+        )
 
     def test_prepare_does_not_accept_drawing_or_unknown_control_fields(self):
         for body in (
@@ -238,32 +248,35 @@ class DiscoveryProjectionTests(unittest.TestCase):
 
     def test_expanded_current_capabilities_keep_optional_fields_and_do_not_add_fake_arguments(self):
         specs = catalog(extra_effects=True, enhance=True, ai_upscale=True)
+        source = source_specs(specs)
         scoped = prepare_scope({"operation": "generate", "features": ["all"]}, specs, ToolScope())
-        properties = project_spec(specs, scoped).properties
+        properties = operation_spec(
+            source["generate"], scoped.for_action("generate")
+        ).properties
         self.assertIn("enhance", properties)
         self.assertNotIn("negative", properties)
-        self.assertIn(
-            "ai_upscale", project_spec(specs, ToolScope()).properties["operation"]["enum"]
-        )
-        self.assertNotIn(
-            "ai_upscale", project_spec(self.specs, ToolScope()).properties["operation"]["enum"]
-        )
+        self.assertIn("ai_upscale", project_spec(specs).properties["operation"]["enum"])
+        self.assertNotIn("ai_upscale", project_spec(self.specs).properties["operation"]["enum"])
         self.assertNotIn(
             "enhance",
-            project_spec(self.specs, ToolScope("generate", frozenset({"enhance"}))).properties,
+            operation_spec(
+                self.source["generate"], ToolScope("generate", frozenset({"enhance"})).for_action("generate")
+            ).properties,
         )
 
     def test_bg_removal_does_not_carry_emotion_fields_or_list(self):
         scope = prepare_scope(
             {"operation": "augment", "effect_name": "bg-removal"}, self.specs, ToolScope()
         )
-        spec = project_spec(self.specs, scope)
+        spec = operation_spec(self.source["augment"], scope.for_action("augment"))
         self.assertEqual(spec.properties["effect"]["enum"], ["bg-removal"])
         self.assertTrue({"mood", "defry", "prompt"}.isdisjoint(spec.properties))
         self.assertNotIn("happy", json.dumps(spec.properties))
-        self.assertIn("emotion", spec.properties["effect_name"]["enum"])
+        self.assertIn("emotion", project_spec(self.specs).properties["effect_name"]["enum"])
         changed = prepare_scope({"effect_name": "emotion"}, self.specs, scope)
-        self.assertIn("mood", project_spec(self.specs, changed).properties)
+        self.assertIn(
+            "mood", operation_spec(self.source["augment"], changed.for_action("augment")).properties
+        )
 
     def test_runtime_accepts_only_loaded_fields_and_source_action(self):
         scope = ToolScope("generate")
@@ -326,30 +339,53 @@ class DiscoveryProjectionTests(unittest.TestCase):
 
     def test_disabled_generation_cannot_be_prepared(self):
         specs = catalog(enabled=False, allowlisted=False)
-        self.assertNotIn(
-            "generate", project_spec(specs, ToolScope()).properties["operation"]["enum"]
-        )
+        self.assertNotIn("generate", project_spec(specs).properties["operation"]["enum"])
         with self.assertRaises(ValueError):
             prepare_scope({"operation": "generate"}, specs, ToolScope())
-        self.assertIn("status", project_spec(specs, ToolScope()).properties["operation"]["enum"])
+        self.assertIn("status", project_spec(specs).properties["operation"]["enum"])
 
-    def test_compact_common_schemas_have_bounded_size(self):
-        for scope, limit in (
-            (ToolScope(), 2500),
-            (ToolScope("generate"), 4000),
-            (ToolScope("augment", effect="bg-removal"), 2500),
-        ):
-            with self.subTest(scope=scope):
-                spec = project_spec(self.specs, scope)
-                payload = {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "properties": spec.properties,
-                }
-                self.assertLess(
-                    len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()),
-                    limit,
-                )
+    def test_field_guide_preserves_real_nested_contracts_and_constraints(self):
+        source = self.source["generate"]
+        scope = ToolScope("generate", frozenset(FEATURE_FIELDS))
+        selected = operation_spec(source, scope)
+        fields = {item["字段"]: item for item in field_guide(source, scope)}
+
+        def without_notes(value):
+            if isinstance(value, dict):
+                return {key: without_notes(item) for key, item in value.items() if key != "description"}
+            if isinstance(value, list):
+                return [without_notes(item) for item in value]
+            return value
+
+        for name, rule in selected.properties.items():
+            with self.subTest(field=name):
+                expected = {key: value for key, value in rule.items() if key not in {"type", "enum", "description"}}
+                self.assertEqual(without_notes(fields[name].get("规则", {})), without_notes(expected))
+        characters = fields["characters"]["规则"]["items"]
+        self.assertEqual(characters["required"], ["prompt"])
+        center = characters["properties"]["center"]
+        self.assertEqual(center["required"], ["x", "y"])
+        self.assertEqual(center["properties"]["x"]["maximum"], 1)
+        self.assertIn("V5", center["description"])
+        references = fields["references"]["规则"]
+        self.assertEqual(references["maxItems"], 16)
+        image = references["items"]["properties"]["image"]
+        self.assertIn("图库编号", image["description"])
+        self.assertEqual(references["items"]["properties"]["image_index"]["minimum"], 1)
+        self.assertLess(len(json.dumps(fields, ensure_ascii=False)), 20000)
+
+    def test_the_visible_definition_is_one_small_fixed_block(self):
+        """对外定义只有装载字段和 params：任何轮次、任何 scope 都是同一小块。"""
+        spec = project_spec(self.specs)
+        payload = {
+            "name": spec.name,
+            "description": spec.description,
+            "properties": spec.properties,
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertLess(len(encoded), 2000)
+        self.assertIn("params", spec.properties)
+        self.assertNotIn("prompt", spec.properties)
 
 
 class ScopeMemoryTests(unittest.TestCase):
@@ -408,18 +444,24 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.sessions[batch.sid] = batch.session
         return batch
 
-    async def test_plain_turns_get_no_drawing_tools_and_no_debug_logs(self):
-        """没点名、也没回复插件消息：连注册好的入口都收回去，而且不刷 DEBUG。"""
+    async def test_plain_turns_get_the_same_fixed_tools_every_time(self):
+        """普通聊天轮也挂同一份小定义：意图靠用户消息末尾的提示，不靠摘工具。"""
         access = self.plugin.plugin_cfg["access"]
         access["mode"] = "public"
-        with self.assertNoLogs("plugin", level="DEBUG"):
-            for user, model in (("alice", "nai4"), ("bob", "nai5"), ("alice", "nai4")):
-                access["default_family"] = model
-                batch = self.batch(user=user)
-                request = LLMRequest(tool_set=ToolSet(self.plugin.tools(batch)))
-                await self.plugin.ensure_tools(batch, request, TagSet())
-                await self.plugin.inject(batch, request, TagSet())
-                self.assertNotIn("nai", request.tool_set)
+        seen = []
+        for user, model in (("alice", "nai4"), ("alice", "nai5"), ("alice", "nai4")):
+            access["default_family"] = model
+            batch = self.batch(user=user)
+            request = LLMRequest(tool_set=ToolSet(self.plugin.tools(batch)))
+            await self.plugin.ensure_tools(batch, request, TagSet())
+            await self.plugin.inject(batch, request, TagSet())
+            self.assertIn("nai", request.tool_set)
+            seen.append(deepcopy(request.tool_set.get("nai").get_schema()))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[1], seen[2])
+        bob = LLMRequest(tool_set=ToolSet(self.plugin.tools(self.batch(user="bob"))))
+        await self.plugin.inject(self.batch(user="bob"), bob, TagSet())
+        self.assertIn("nai", bob.tool_set)
 
     async def test_replying_to_our_own_message_still_gets_the_tools(self):
         """回复插件自己发的消息也算点名，改参数不用再打一遍 nai。"""
@@ -456,43 +498,47 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 request = LLMRequest(tool_set=ToolSet())
                 await self.plugin.inject(batch, request, TagSet())
                 action = request.tool_set.get("nai").parameters["properties"]["action"]
-                self.assertEqual(action["enum"], ["prepare", "status"])
+                self.assertIn("status", action["enum"])
+                self.assertIn("generate", action["enum"])
         self.assertEqual(
             [record.getMessage() for record in captured.records],
             ["route=explicit model=nai4 tools=1", "route=reply model=nai4 tools=1"],
         )
 
-    async def test_prepare_is_metadata_only_and_next_real_hook_exposes_the_requested_group(self):
+    async def test_prepare_is_metadata_only_and_returns_the_field_guide(self):
         batch = self.batch(text="用 nai 看看")
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(batch, request, TagSet())
         tool = request.tool_set.get("nai")
-        self.assertEqual(tool.parameters["properties"]["action"]["enum"], ["prepare"])
+        self.assertIn("generate", tool.parameters["properties"]["action"]["enum"])
+        before_schema = json.dumps(tool.get_schema(), ensure_ascii=False, sort_keys=True)
         before = deepcopy(self.plugin.repo.state(self.plugin.owner(batch)))
         ready = json.loads(
             await tool.execute(batch, action="prepare", operation="generate", features=["director"])
         )
         self.assertEqual(ready["状态"], "已准备")
+        fields = {item["字段"] for item in ready["字段"]}
+        self.assertIn("references", fields)
+        self.assertIn("说明", ready)
         self.assertEqual(self.plugin.repo.state(self.plugin.owner(batch)), before)
         self.assertEqual(self.plugin.repo.jobs(), [])
         await self.plugin.ensure_tools(batch, request, TagSet())
         schema = request.tool_set.get("nai").get_schema()
-        self.assertIn("references", schema["parameters"]["properties"])
-        self.assertEqual(
-            schema["parameters"]["properties"]["action"]["enum"], ["prepare", "generate"]
-        )
+        self.assertEqual(json.dumps(schema, ensure_ascii=False, sort_keys=True), before_schema)
+        self.assertNotIn("references", schema["parameters"]["properties"])
         self.plugin.client.generate.assert_not_awaited()
 
     async def test_same_object_cannot_replay_loading_into_another_user_or_turn(self):
         batch = self.batch()
         tool = self.plugin.tools(batch)[0]
         await tool.execute(batch, action="prepare", operation="generate", features=["sampling"])
-        self.assertIn("steps", self.plugin.tools(batch)[0].parameters["properties"])
+        self.assertIn("generate", self.plugin.tools(batch)[0].scope.operations)
+        self.assertNotIn("steps", self.plugin.tools(batch)[0].parameters["properties"])
         for fresh in (self.batch(user="bob"), self.batch(), self.batch(text="另一条消息")):
             with self.subTest(user=self.plugin.sender(fresh).user_id):
-                self.assertEqual(
+                self.assertIn(
+                    "generate",
                     self.plugin.tools(fresh)[0].parameters["properties"]["action"]["enum"],
-                    ["prepare"],
                 )
                 result = await tool.execute(fresh, action="generate", prompt="a tree")
                 self.assertIn("本轮", result)
@@ -502,13 +548,14 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_reused_object_rechecks_current_permission_and_refreshes_on_rejection(self):
         batch = self.batch(text="用 NAI 画一张")
         tool = self.plugin.tools(batch)[0]
-        self.assertIn("nai5", tool.parameters["properties"]["model"]["enum"])
+        self.assertNotIn("model", tool.parameters["properties"])
         self.plugin.plugin_cfg["access"]["allowlist"] = []
         result = await tool.execute(
             batch, action="generate", prompt="a tree", model="nai5", preview=True
         )
-        self.assertIn("模型不在可选范围", result)
-        self.assertNotIn("nai5", tool.parameters["properties"]["model"]["enum"])
+        dumped = json.dumps(result, ensure_ascii=False)
+        self.assertTrue("模型不在可选范围" in dumped or "参数不对" in dumped, dumped)
+        self.assertNotIn("已提交", dumped)
         self.assertEqual(self.plugin.repo.jobs(), [])
 
     async def test_preview_only_defaults_to_preview_but_an_explicit_false_wins(self):
@@ -602,7 +649,127 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs(), [])
         self.plugin.client.generate.assert_not_awaited()
 
-    async def offline_loop(self, batch, tool=None):
+    async def test_params_channel_merges_object_and_flat_fields_win(self):
+        """参数经 params 对象传入；同名字段平铺写的优先，坏 params 不进业务。"""
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        batch = self.batch(text="用 NAI 画一只猫")
+        tool = self.plugin.tools(batch)[0]
+        result = await tool.execute(
+            batch, action="generate", params={"prompt": "from params", "preview": True}
+        )
+        self.assertEqual(result["状态"], "预览")
+        self.assertEqual(seen[-1]["prompt"], "from params")
+        self.assertTrue(seen[-1]["preview"])
+        result = await tool.execute(
+            batch,
+            action="generate",
+            prompt="flat wins",
+            params={"prompt": "from params", "preview": True},
+        )
+        self.assertEqual(result["状态"], "预览")
+        self.assertEqual(seen[-1]["prompt"], "flat wins")
+        for bad_params in ("not json", "[1, 2]"):
+            bad = await tool.execute(batch, action="generate", params=bad_params)
+            self.assertIn("params 要是对象", json.dumps(bad, ensure_ascii=False))
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+
+    async def test_params_channel_obeys_default_named_and_recalled_models(self):
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai4"
+        cases = (
+            ("用 NAI 画一只猫", {"model": "nai5"}, "nai4"),
+            ("用 nai5 画一只猫", {"model": "nai4"}, "nai5"),
+            ("用 NAI 再画一张", {"model": "nai5", "recall": True}, "nai5"),
+            ("用 NAI 再画一张", {"model": "nai5", "inherit": True}, "nai5"),
+        )
+        for text, fields, expected in cases:
+            with self.subTest(text=text, fields=fields):
+                batch = self.batch(text=text)
+                tool = self.plugin.tools(batch)[0]
+                schema_before = json.dumps(tool.get_schema(), sort_keys=True)
+                result = await tool.execute(
+                    batch, action="generate", params={"prompt": "a cat", "preview": True, **fields}
+                )
+                self.assertEqual(result["状态"], "预览", result)
+                self.assertEqual(seen[-1]["model"], expected)
+                self.assertEqual(json.dumps(tool.get_schema(), sort_keys=True), schema_before)
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+
+    async def test_false_recall_and_inherit_cannot_bypass_model_defaults(self):
+        seen = []
+
+        async def fake_generate(event, **kwargs):
+            seen.append(kwargs)
+            return {"状态": "预览", "张数": 0}
+
+        self.plugin.nai_generate = fake_generate
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai4"
+        for channel in ("flat", "params"):
+            for flag in ("recall", "inherit"):
+                for value in (False, "false", "0", "否", 0):
+                    with self.subTest(channel=channel, flag=flag, value=value):
+                        batch = self.batch(text="用 NAI 画一只猫")
+                        body = {"prompt": "a cat", "model": "nai5", "preview": True, flag: value}
+                        fields = {"params": body} if channel == "params" else body
+                        result = await self.plugin.tools(batch)[0].execute(
+                            batch, action="generate", **fields
+                        )
+                        self.assertEqual(result["状态"], "预览", result)
+                        self.assertIs(seen[-1][flag], False)
+                        self.assertEqual(seen[-1]["model"], "nai4")
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+        self.ctx.send_message_chain.assert_not_awaited()
+
+    async def test_invalid_recall_and_inherit_report_field_types_before_business(self):
+        run = AsyncMock(side_effect=AssertionError("非法布尔值不应进入业务"))
+        self.plugin.nai_generate = run
+        for channel in ("flat", "params"):
+            for flag in ("recall", "inherit"):
+                for value in ("banana", 2):
+                    with self.subTest(channel=channel, flag=flag, value=value):
+                        batch = self.batch(text="用 NAI 画一张，只预览")
+                        body = {"prompt": "a cat", "preview": True, flag: value}
+                        fields = {"params": body} if channel == "params" else body
+                        reply = await self.plugin.tools(batch)[0].execute(batch, action="generate", **fields)
+                        self.assertEqual(reply["状态"], "参数不对", reply)
+                        self.assertIn(flag, json.dumps(reply, ensure_ascii=False))
+        run.assert_not_awaited()
+        self.plugin.client.generate.assert_not_awaited()
+        self.ctx.send_message_chain.assert_not_awaited()
+        self.assertEqual(self.plugin.repo.jobs(), [])
+
+    async def test_params_channel_cannot_bypass_permission_or_inject_identity(self):
+        batch = self.batch(text="用 NAI 画一只猫")
+        self.plugin.plugin_cfg["access"]["allowlist"] = []
+        for params in (
+            {"prompt": "a cat", "model": "nai5", "preview": True},
+            {"prompt": "a cat", "owner": "bob"},
+            json.dumps({"prompt": "a cat", "inputs": {"sid": "another-chat"}}),
+        ):
+            with self.subTest(params=params):
+                result = await self.plugin.tools(batch)[0].execute(batch, action="generate", params=params)
+                self.assertIn("参数不对", json.dumps(result, ensure_ascii=False))
+                self.assertNotIn("已提交", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+        self.ctx.send_message_chain.assert_not_awaited()
+
+    async def offline_loop(self, batch, tool=None, request=None, mutate_tools=None):
         """直接运行 Kira 原生循环；没有自造每步注入或序列化钩子。"""
         responses = [
             {"action": "prepare", "operation": "generate", "features": ["sampling"]},
@@ -615,12 +782,16 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             },
         ]
         snapshots = []
+        prompt_snapshots = []
 
         class OfflineModel:
             model = SimpleNamespace(provider_name="offline-fixture", model_name="scope-loop")
 
             async def chat(self, request):
                 snapshots.append(deepcopy(request.tools))
+                prompt_snapshots.append([deepcopy(message.to_dict()) for message in request.messages])
+                if len(snapshots) == 1 and mutate_tools is not None:
+                    mutate_tools(request.tool_set)
                 if len(snapshots) <= len(responses):
                     index = len(snapshots) - 1
                     return LLMResponse(
@@ -638,12 +809,13 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     )
                 return LLMResponse("预览完成")
 
-        request = LLMRequest(tool_set=ToolSet([tool] if tool else []))
+        supplied_request = request is not None
+        request = request if supplied_request else LLMRequest(tool_set=ToolSet([tool] if tool else []))
         if tool is None:
-            await self.plugin.inject(batch, request, TagSet())
-            context = AgentExecutionContext(
-                event=batch, messages=[OpenAIMessage(role="user", content="请画一棵树")]
-            )
+            if not supplied_request:
+                await self.plugin.inject(batch, request, TagSet())
+            messages = deepcopy(request.messages) if supplied_request else [OpenAIMessage(role="user", content="请画一棵树")]
+            context = AgentExecutionContext(event=batch, messages=messages)
             executor = IMToolExecutor(batch)
         else:
             context = SubAgentExecutionContext(
@@ -661,11 +833,16 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 3)
         self.assertTrue(all(result.state == "success" for result in results))
         self.assertEqual(len(snapshots), 3)
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[1], snapshots[2])
+        for current in prompt_snapshots[1:]:
+            self.assertEqual(current[:len(prompt_snapshots[0])], prompt_snapshots[0])
         first = snapshots[0][0]["function"]["parameters"]["properties"]
         second = snapshots[1][0]["function"]["parameters"]["properties"]
         self.assertNotIn("steps", first)
-        self.assertIn("steps", second)
-        self.assertEqual(second["action"]["enum"], ["prepare", "generate"])
+        self.assertEqual(first, second)
+        self.assertIn("params", first)
+        self.assertIn("generate", first["action"]["enum"])
         self.assertEqual(
             json.loads(results[0].llm_response.tool_results[0]["content"])["状态"], "已准备"
         )
@@ -675,10 +852,121 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.client.generate.assert_not_awaited()
         return snapshots
 
+    async def native_host_request(self, batch, other_tools, late_hook=None):
+        """实际运行 Kira BuildRequest 和 AssembleRequest；仅宿主服务用离线桩。"""
+        values = {"locale.lang": "zh-CN", "bot_config.agent.max_tool_loop": 4,
+                  "bot_config.agent.max_tool_calls_per_turn": 4}
+        host_config = SimpleNamespace(
+            get=lambda key, default=None: {},
+            get_config=lambda key, default=None: values.get(key, default),
+            get_timezone=lambda: None,
+        )
+        persona = SimpleNamespace(id="fixture-persona", content="合成测试人设", chat_rules="只陈述已知事实",
+                                  private_chat_rules="", group_chat_rules="")
+        prompt_manager = PromptManager(host_config, SimpleNamespace(get_persona=AsyncMock(return_value=persona)))
+        history = [{"role": "user", "content": "共同历史"}, {"role": "assistant", "content": "保留原记录"}]
+        stored = SimpleNamespace(session_title="缓存测试", flatten_content=lambda: deepcopy(history))
+        legacy = StudioTool(self.plugin, "nai", "宿主注册的旧短入口", {}, ())
+        services = SimpleNamespace(
+            config=host_config,
+            session_manager=SimpleNamespace(get_session=AsyncMock(return_value=stored)),
+            prompt_manager=prompt_manager,
+            provider_mgr=SimpleNamespace(get_default_llm=lambda **kwargs: SimpleNamespace()),
+            tool_manager=SimpleNamespace(build_tool_set=lambda: ToolSet([*other_tools, legacy])),
+            mcp_manager=SimpleNamespace(get_tool_server_map=lambda: {}),
+            skills_manager=SimpleNamespace(skills_info=[]),
+            subagent_manager=SimpleNamespace(presets=SimpleNamespace(build_presets_prompt=lambda sid: None)),
+            message_history=None,
+        )
+        # 仅替代前置消息格式化；Build 与 Assemble 仍运行真实宿主实现。
+        for message in batch.messages:
+            if message.message_str is None:
+                message.message_str = "".join(element.text for element in message.chain if isinstance(element, fixtures.Text))
+        native = IMBatchContext(services=services, event=batch)
+        self.assertTrue(await BuildRequestStage().run(native))
+
+        async def plugin_hooks(event, request, tags):
+            await self.plugin.inject(event, request, tags)
+            await self.plugin.ensure_tools(event, request, tags)
+
+        handlers = [SimpleNamespace(exec_handler=plugin_hooks)]
+        if late_hook is not None:
+            handlers.append(SimpleNamespace(exec_handler=late_hook))
+        with patch("core.workflow.src.im.stages.assemble.event_handler_reg.get_handlers", return_value=handlers):
+            self.assertTrue(await AssembleRequestStage().run(native))
+        self.assertEqual(native.request.tools, native.request.tool_set.to_list())
+        persisted = "".join(item.to_string() for item in native.request.user_prompt if item.persist)
+        self.assertEqual(native.new_messages[0].content, persisted)
+        for item in native.request.user_prompt:
+            if item.name in {"nai_studio_turn", "nai_studio_completion"}:
+                self.assertFalse(item.persist)
+                self.assertNotIn(item.to_string(), persisted)
+        return native.request
+
+    def foreign_tools(self):
+        return [StudioTool(self.plugin, name, "固定外部工具", {"value": {"type": "string"}}, ())
+                for name in ("fixture_first", "fixture_second")]
+
+    async def test_native_pipeline_preserves_tools_and_system_across_plain_named_and_notice_turns(self):
+        foreign = self.foreign_tools()
+        plain = await self.native_host_request(self.batch("正常聊天，不要出图"), foreign)
+        named_batch = self.batch("用 NAI 画一棵树，只预览")
+        named = await self.native_host_request(named_batch, foreign)
+        self.assertEqual(plain.tools, named.tools)
+        self.assertEqual([item.to_dict() for item in plain.messages[:-1]],
+                         [item.to_dict() for item in named.messages[:-1]])
+        hints = [item for item in named.user_prompt if item.name == "nai_studio_turn"]
+        self.assertEqual(len(hints), 1)
+        self.assertFalse(hints[0].persist)
+        await self.offline_loop(named_batch, request=named)
+        notice_batch = self.batch("")
+        notice_batch.messages[-1].extra = {"nai_studio_completion": True, "nai_studio_facts": "第 1 张画好了"}
+        notice = await self.native_host_request(notice_batch, list(reversed(foreign)))
+        self.assertEqual(named.tools, notice.tools)
+        self.assertEqual([item.to_dict() for item in named.messages[:-1]],
+                         [item.to_dict() for item in notice.messages[:-1]])
+        self.assertFalse(next(item for item in notice.user_prompt if item.name == "nai_studio_completion").persist)
+        refused = await notice.tool_set.get("nai").execute(notice_batch, action="generate", params={"prompt": "a tree"})
+        self.assertIn("这轮不调用", json.dumps(refused, ensure_ascii=False))
+        self.assertEqual(self.plugin.repo.jobs(), [])
+        self.plugin.client.generate.assert_not_awaited()
+        self.ctx.send_message_chain.assert_not_awaited()
+
+    async def test_native_agent_keeps_schema_snapshot_when_tool_set_changes(self):
+        foreign = self.foreign_tools()
+        batch = self.batch("用 NAI 画一棵树，只预览")
+        request = await self.native_host_request(batch, foreign)
+        mutated = []
+
+        def mutate_tools(tools):
+            tools.add(foreign[0])
+            mutated.append([item.name for item in tools.tools])
+
+        snapshots = await self.offline_loop(batch, request=request, mutate_tools=mutate_tools)
+        self.assertEqual(mutated, [["nai", "fixture_second", "fixture_first"]])
+        self.assertEqual(snapshots[0], snapshots[1])
+        self.assertEqual(snapshots[1], snapshots[2])
+
+    async def test_native_assemble_does_not_hide_a_later_plugins_tool_reordering(self):
+        foreign = self.foreign_tools()
+        before = await self.native_host_request(self.batch("用 NAI 看看"), foreign)
+
+        async def late_hook(event, request, tags):
+            request.tool_set.add(foreign[0])
+
+        after = await self.native_host_request(self.batch("用 NAI 看看"), foreign, late_hook=late_hook)
+        self.assertEqual([item["function"]["name"] for item in before.tools],
+                         ["nai", "fixture_first", "fixture_second"])
+        self.assertEqual([item["function"]["name"] for item in after.tools],
+                         ["nai", "fixture_second", "fixture_first"])
+        self.assertEqual(before.tools[0], after.tools[0])
+        self.assertEqual(before.messages[0].to_dict(), after.messages[0].to_dict())
+
     async def test_native_kira_root_loop_loads_then_uses_schema_without_reinjecting(self):
         snapshots = await self.offline_loop(self.batch(text="用 nai 看看"))
-        self.assertEqual(
-            snapshots[0][0]["function"]["parameters"]["properties"]["action"]["enum"], ["prepare"]
+        self.assertIn(
+            "generate",
+            snapshots[0][0]["function"]["parameters"]["properties"]["action"]["enum"],
         )
 
     async def test_native_kira_child_loop_keeps_fresh_view_scope_and_original_caller(self):
@@ -710,19 +998,20 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         batch = self.batch()
         tool = self.plugin.tools(batch)[0]
         schema = tool.get_schema()
+        before = json.dumps(schema, ensure_ascii=False, sort_keys=True)
         other = self.plugin.tools(self.batch(user="bob"))[0].get_schema()
         await tool.execute(batch, action="prepare", operation="generate", features=["director"])
         self.assertIs(schema, tool.get_schema())
-        self.assertIn("references", schema["parameters"]["properties"])
+        self.assertEqual(json.dumps(schema, ensure_ascii=False, sort_keys=True), before)
+        self.assertNotIn("references", schema["parameters"]["properties"])
         self.assertNotIn("references", other["parameters"]["properties"])
 
     async def test_final_result_releases_prepared_scope(self):
         batch = self.batch()
         await self.plugin.tools(batch)[0].execute(batch, action="prepare", operation="generate")
+        self.assertIn("generate", self.plugin.tools(batch)[0].scope.operations)
+        await self.plugin.clear_tool_scope(batch, "done")
+        self.assertNotIn("generate", self.plugin.tools(batch)[0].scope.operations)
         self.assertIn(
             "generate", self.plugin.tools(batch)[0].parameters["properties"]["action"]["enum"]
-        )
-        await self.plugin.clear_tool_scope(batch, "done")
-        self.assertEqual(
-            self.plugin.tools(batch)[0].parameters["properties"]["action"]["enum"], ["prepare"]
         )

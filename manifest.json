@@ -1,7 +1,7 @@
 {
   "plugin_id": "kira_plugin_nai_studio",
   "display_name": "NAI Studio",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "BA7LCY",
   "description": "Kira 原生 NovelAI 绘图、图生图与局部重画、素材和完整方案、片段组合及图库任务管理。",
   "license": "GPL-3.0",

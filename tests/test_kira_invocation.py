@@ -315,6 +315,7 @@ class KiraInvocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs(), [])
 
     async def test_permission_revoked_during_capability_lookup_prevents_enqueue(self):
+        self.plugin.plugin_cfg["access"]["default_family"] = "nai5"
         tool = await self.delegated_tool()
 
         async def capability(event):

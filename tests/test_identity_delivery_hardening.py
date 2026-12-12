@@ -28,7 +28,7 @@ class IdentityDeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.worker.submit = lambda jobs: tuple(row["id"] for row in self.plugin.repo.enqueue(jobs))
         self.plugin.client.generate = AsyncMock(return_value=(fixtures.PNG, "conn-1", None, 123))
         self.plugin.client.upscale = AsyncMock(return_value=fixtures.PNG)
-        self.event = fixtures.event(user="alice", images=True)
+        self.event = fixtures.event(user="alice", images=True, text="用 nai5 画一张人物肖像")
         self.ctx.sessions[self.event.sid] = self.event.session
         self.owner = self.plugin.owner(self.event)
 

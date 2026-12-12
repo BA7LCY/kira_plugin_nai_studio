@@ -50,7 +50,7 @@ class ReferenceFieldTests(unittest.IsolatedAsyncioTestCase):
             "nai", self.event, action="prepare", operation="generate", features=["director"]
         )
         self.assertEqual(prepared["状态"], "已准备")
-        self.assertIn("references", prepared["字段"])
+        self.assertIn("references", [item["字段"] for item in prepared["字段"]])
 
     async def asyncTearDown(self):
         await self.plugin.terminate()
