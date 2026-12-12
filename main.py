@@ -4731,7 +4731,7 @@ class NaiStudio(BasePlugin):
         Returns ``(mode, model)`` where mode is ``optout`` (the user said not to
         use nai), ``explicit`` (they named it), ``reply`` (they replied to a
         message this plugin sent) or ``silent`` (anything else). Silence is the
-        default: the tool stays registered, but nothing pushes the model to it.
+        default: the drawing tools are not handed out at all this turn.
         """
         try:
             chain = event.messages[-1].chain
