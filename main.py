@@ -4798,6 +4798,8 @@ class NaiStudio(BasePlugin):
         names = [tool.name for tool in tools]
         kept = [tool for tool in req.tool_set.tools if tool.name not in names]
         req.tool_set.tools = [*tools, *kept]
+        # 记下这一轮真正发出去的工具顺序：通知轮要原样再发一次，顺序变了缓存照样断。
+        self.remember_completion_tools(event, tools, [tool.name for tool in req.tool_set.tools])
 
     @on.llm_request(priority=Priority.SYS_LOW - 1)
     async def bind_delegated_tools(self, event, req, *_):
@@ -4832,14 +4834,19 @@ class NaiStudio(BasePlugin):
     # 记住上一轮发给模型的工具，完成通知轮原样复用：工具块一动，整段前缀缓存就白费。
     COMPLETION_TOOL_CACHE = 32
 
-    def remember_completion_tools(self, event, tools):
-        """Keep this turn's drawing tools so the notice turn can send the same block."""
+    def remember_completion_tools(self, event, tools, order=None):
+        """Keep this turn's drawing tools so the notice turn can send the same block.
+
+        顺序也要记：宿主每轮重建工具列表时，别家的工具先后会变。只把自家的工具
+        放回最前面，后面那截照样换了位，前缀缓存一样要重算。
+        """
         sid = getattr(event, "sid", None)
         if not sid:
             return
+        names = tuple(order if order is not None else [tool.name for tool in tools])
         cache = self._completion_tools
         cache.pop(sid, None)
-        cache[sid] = tuple(tools)
+        cache[sid] = (tuple(tools), names)
         while len(cache) > self.COMPLETION_TOOL_CACHE:
             cache.pop(next(iter(cache)), None)
 
@@ -4936,13 +4943,22 @@ class NaiStudio(BasePlugin):
         if not cached:
             req.tool_set.remove(*DRAW_TOOLS)
             return
-        names = {tool.name for tool in cached}
+        ours, order = cached
+        mine = {tool.name: tool for tool in ours}
         current = {}
         for tool in req.tool_set.tools:
             current.setdefault(tool.name, tool)
-        front = [current.get(tool.name, tool) for tool in cached]
-        rest = [tool for tool in req.tool_set.tools if tool.name not in names]
-        req.tool_set.tools = [*front, *rest]
+        restored = []
+        for name in order:
+            if name in mine:
+                # 自家的工具用上一轮那个实例：描述是按当时范围展开过的，换成宿主
+                # 默认那份短说明，系统提示里的工具清单跟着变，前缀就断在这里。
+                restored.append(mine[name])
+            elif name in current:
+                restored.append(current[name])
+        restored_names = {tool.name for tool in restored}
+        rest = [tool for tool in req.tool_set.tools if tool.name not in restored_names]
+        req.tool_set.tools = [*restored, *rest]
 
     @on.final_result()
     async def clear_tool_scope(self, event, result, *_):

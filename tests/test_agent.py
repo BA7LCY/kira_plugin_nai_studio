@@ -47,6 +47,16 @@ class _ForeignTool(BaseTool):
         return ""
 
 
+class _NamedTool(_ForeignTool):
+    """带名字的宿主工具：宿主每轮自建顺序会漂，需要能造出不同的排列。"""
+
+    def __init__(self, name):
+        self.name = name
+
+    def get_schema(self):
+        return {"name": self.name, "description": self.description, "parameters": self.parameters}
+
+
 class PolicyTests(unittest.TestCase):
     def test_character_split_protects_randomizer_blocks(self):
         from kira_plugin_nai_studio.core.domain import (
@@ -675,6 +685,36 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
         second.tool_set.add(_ForeignTool())
         await self.plugin.inject(notice, second, TagSet())
         self.assertEqual([tool.name for tool in second.tool_set.tools], before)
+
+    async def test_completion_restores_the_previous_block_not_the_host_default(self):
+        """宿主会塞自己那份默认短定义、别的工具还会换位：通知轮要整块按上一轮复原。
+
+        真实环境里宿主每轮新建工具列表，nai 那份描述是插件按当轮范围展开的长版；
+        按名字换成宿主默认实例，系统提示里的工具清单就跟着变，前缀缓存断在这里。
+        """
+        normal = fixtures.event()
+        first = LLMRequest(tool_set=ToolSet())
+        first.tool_set.add(_NamedTool("web_search"))
+        first.tool_set.add(_NamedTool("spawn_agent"))
+        await self.plugin.inject(normal, first, TagSet())
+        await self.plugin.ensure_tools(normal, first, TagSet())
+        before = [tool.name for tool in first.tool_set.tools]
+        self.assertEqual(before, ["nai", "web_search", "spawn_agent"])
+        loaded = self.plugin.tool_block_fingerprint(first)
+
+        notice = fixtures.event()
+        notice.messages[-1].extra = {
+            "nai_studio_completion": True,
+            "nai_studio_facts": ["第 1 张画好了"],
+        }
+        second = LLMRequest(tool_set=ToolSet())
+        # 宿主这轮先放了自己的默认 nai（短说明），别家的工具顺序也换了个个儿。
+        second.tool_set.add(_NamedTool("spawn_agent"))
+        second.tool_set.add(StudioTool(self.plugin, "nai", "宿主默认的短说明", {}))
+        second.tool_set.add(_NamedTool("web_search"))
+        await self.plugin.inject(notice, second, TagSet())
+        self.assertEqual([tool.name for tool in second.tool_set.tools], before)
+        self.assertEqual(self.plugin.tool_block_fingerprint(second), loaded)
 
     async def test_completion_tool_block_is_byte_for_byte_the_previous_one(self):
         """上一轮最后一个请求发的工具块，通知轮要一字不差地再发一次。
