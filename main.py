@@ -4924,18 +4924,25 @@ class NaiStudio(BasePlugin):
         )
 
     def keep_completion_tools(self, event, req):
-        """Report-only turn: same tool set as last turn, so the prefix stays cached.
+        """Report-only turn: same tool block as last turn, so the prefix stays cached.
 
         Nothing can be spent here anyway -- every drawing tool refuses to run on a
         completion event -- so the only thing dropping them bought was a cold
-        prompt. When no tool set was recorded (new process, another session), fall
-        back to removing them.
+        prompt. 上一轮 ensure_tools 把这些工具排在工具块最前面，这里必须按同样的
+        位置放回去：tool_set.add() 会把同名工具挪到末尾，工具块一移位，后面整段
+        提示前缀的缓存照样白费。没记到上一轮时退回老做法，宁可不给工具。
         """
         cached = self._completion_tools.get(getattr(event, "sid", None))
         if not cached:
             req.tool_set.remove(*DRAW_TOOLS)
             return
-        req.tool_set.add(*cached)
+        names = {tool.name for tool in cached}
+        current = {}
+        for tool in req.tool_set.tools:
+            current.setdefault(tool.name, tool)
+        front = [current.get(tool.name, tool) for tool in cached]
+        rest = [tool for tool in req.tool_set.tools if tool.name not in names]
+        req.tool_set.tools = [*front, *rest]
 
     @on.final_result()
     async def clear_tool_scope(self, event, result, *_):

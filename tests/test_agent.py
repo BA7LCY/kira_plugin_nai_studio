@@ -14,6 +14,7 @@ import test_studio as fixtures
 from core.agent.tool import ToolSet
 from core.provider import LLMRequest
 from core.tag import TagSet
+from core.utils.tool_utils import BaseTool
 from kira_plugin_nai_studio.core.attachments import reference
 from kira_plugin_nai_studio.core.domain import (
     VIBE_INFO,
@@ -33,6 +34,17 @@ from kira_plugin_nai_studio.core.settings import normalize, schema, with_default
 from kira_plugin_nai_studio.core.tool_catalog import fragment_page, merged_spec, tool_specs
 from kira_plugin_nai_studio.core.worker import Worker
 from kira_plugin_nai_studio.main import NaiStudio, StudioTool, stored_request
+
+
+class _ForeignTool(BaseTool):
+    """别的插件注册的工具，用来证明通知轮不会把本插件的工具挪到后面。"""
+
+    name = "web_search"
+    description = "不是本插件的工具"
+    parameters = {"type": "object", "properties": {}}
+
+    async def execute(self, *args, **kwargs):
+        return ""
 
 
 class PolicyTests(unittest.TestCase):
@@ -644,14 +656,15 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
         self.fixture.ctx.send_message_chain.assert_awaited_once()
 
     async def test_completion_keeps_the_tool_block_so_the_prefix_stays_cached(self):
-        """通知轮不再摘工具：工具块一动，整段提示前缀的缓存就全部失效。"""
+        """通知轮不再摘工具，也不许把工具挪到最后：工具块一动，前缀缓存就全失效。"""
         normal = fixtures.event()
         first = LLMRequest(tool_set=ToolSet())
-        for tool in self.plugin.tools(normal):
-            first.tool_set.add(tool)
+        first.tool_set.add(_ForeignTool())
         await self.plugin.inject(normal, first, TagSet())
+        await self.plugin.ensure_tools(normal, first, TagSet())
+        ours = [tool.name for tool in self.plugin.tools(normal)]
         before = [tool.name for tool in first.tool_set.tools]
-        self.assertTrue(set(DRAW_TOOLS) & set(before))
+        self.assertEqual(before, [*ours, "web_search"])
 
         notice = fixtures.event()
         notice.messages[-1].extra = {
@@ -659,6 +672,7 @@ class InjectedServiceTests(unittest.IsolatedAsyncioTestCase):
             "nai_studio_facts": ["第 1 张画好了"],
         }
         second = LLMRequest(tool_set=ToolSet())
+        second.tool_set.add(_ForeignTool())
         await self.plugin.inject(notice, second, TagSet())
         self.assertEqual([tool.name for tool in second.tool_set.tools], before)
 
