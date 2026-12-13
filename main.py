@@ -625,6 +625,11 @@ class StudioTool(BaseTool):
 class NaiTool(StudioTool):
     """固定的短入口；本轮动作字段通过 prepare 返回，执行时复检。"""
 
+    # 出图门禁覆盖全部新图片动作，不复用仅供绘图字段分组的 IMAGE_OPERATIONS。
+    IMAGE_ACTIONS = IMAGE_OPERATIONS | frozenset({
+        "inpaint", "outpaint", "upscale", "augment", "ai_upscale", "reroll", "sample",
+    })
+
     def __init__(
         self, plugin, spec, *, catalog=(), scope=None, scope_text=None,
         input_text="", scope_context=None,
@@ -810,6 +815,18 @@ class NaiTool(StudioTool):
             if refusal is not None:
                 return refusal
             corrections = normalize_types(action, kwargs, live.catalog, live.scope)
+            # 来源已由适配层验证；prepare、型号参数和旧工具加载状态都不是出图授权。
+            # 只有 generate/edit 的真实预览无副作用，布尔值归一后才可豁免。
+            if (
+                action in self.IMAGE_ACTIONS
+                and context.source != "delegated"
+                and self.plugin.route(event)[0] not in {"explicit", "reply"}
+                and not (action in IMAGE_OPERATIONS and kwargs.get("preview") is True)
+            ):
+                raise ValueError(
+                    "本轮没有点名 NAI，也没有回复本插件图片；这次没有提交或出图。"
+                    "不要再尝试 NAI 生图，改用本轮其他绘图工具。"
+                )
             # 两条参数通道都先校正布尔值，再按设置与用户点名确定型号。
             self.settle_model(event, kwargs, live)
             validate_call(action, kwargs, live.catalog, live.scope)
@@ -4749,12 +4766,10 @@ class NaiStudio(BasePlugin):
         )]
 
     def route(self, event):
-        """Decide how much this turn belongs to nai.
+        """只识别本轮聊天的 NAI 点名、回复和拒用，返回 (mode, model)。
 
-        Returns ``(mode, model)`` where mode is ``optout`` (the user said not to
-        use nai), ``explicit`` (they named it), ``reply`` (they replied to a
-        message this plugin sent) or ``silent`` (anything else). Silence is the
-        default: the drawing tools are not handed out at all this turn.
+        optout 表示拒用，explicit 表示点名，reply 表示回复本插件已发送图片，
+        其他消息默认 silent。工具定义常驻，实际出图授权在执行层复检。
         """
         try:
             chain = event.messages[-1].chain
@@ -4789,8 +4804,8 @@ class NaiStudio(BasePlugin):
             return "reply", model
         return "silent", model
 
-    # 工具定义固定、每轮都挂着，模型请求的工具块不再随 scope 变化。要不要真的
-    # 画图由模型按用户的话判断，执行层再按权限和本轮意图把关。
+    # 工具定义固定、每轮都挂着，模型请求的工具块不再随 scope 变化。实际出图
+    # 必须点名、回复本插件图片或来自可信委托，执行层仍复检权限和防重。
 
     def offers_tools(self, event):
         """这一轮该不该把绘图工具交给模型；只看能力和配置，不看措辞。"""
@@ -4815,7 +4830,11 @@ class NaiStudio(BasePlugin):
     TURN_HINTS = {
         "explicit": "这一轮用户点名了 NAI（型号 {model}）：要画图、改图、处理图片或管理图库就直接用 nai 工具，参数拿不准先 prepare。",
         "reply": "这一轮用户回复的是本插件发的消息：要接着画、改这张图或换个尺寸就用 nai 工具。",
-        "silent": "这一轮用户没有点名 NAI：只有确实要画图、改图、处理图片或管理图库时才用 nai 工具，闲聊不要调用。",
+        "silent": (
+            "这一轮用户没有点名 NAI，也没有回复本插件图片：不要调用 NAI 出图、改图或处理成新图片；"
+            "字段说明先 prepare，只读查询、只预览不提交和用户要求的图库管理仍可用。"
+            "要画图请改用本轮其他绘图工具，闲聊不要调用。"
+        ),
         "optout": "用户这一轮说不要用 NAI：不要调用 nai 工具。",
     }
 
