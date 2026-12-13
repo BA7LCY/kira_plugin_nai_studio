@@ -1631,8 +1631,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notice.message.extra["nai_studio_prompt_key"], "result_prompt")
         facts = notice.message.extra["nai_studio_facts"]
         self.assertEqual(facts[0], "第 1 张画好了")
-        self.assertEqual(facts[1], "第 2 张没成（接口出错，可能已经扣费）")
-        self.assertEqual(facts[2], "两张里成一张")
+        self.assertEqual(facts[1], "第 2 张出图结果未确认（接口出错，可能已经扣费）")
+        self.assertEqual(facts[2], "共 2 张，已确认发送 1 张")
         batch = KiraMessageBatchEvent(
             supported_elements=notice.supported_elements,
             timestamp=notice.timestamp,

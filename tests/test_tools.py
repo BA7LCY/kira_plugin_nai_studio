@@ -516,8 +516,8 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             [
                 "第 1 张没成（取消了，没有扣费）",
                 "第 2 张没成（插件内部出错，没有扣费）",
-                "第 3 张没成（插件内部出错，可能已经扣费）",
-                "三张都没成",
+                "第 3 张出图结果未确认（插件内部出错，可能已经扣费）",
+                "共 3 张，已确认发送 0 张",
             ],
         )
         for legacy in ({"state": "cancelled"},
@@ -541,7 +541,8 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         notice = self.ctx.event_bus.publish.await_args.args[0]
         self.assertEqual(notice.message.extra["nai_studio_prompt_key"], "result_prompt")
         facts = notice.message.extra["nai_studio_facts"]
-        self.assertEqual(facts[-1], "两张里成一张")
+        self.assertEqual(facts[-1], "共 2 张，已确认发送 1 张")
+        self.assertIn("出图结果未确认", facts[1])
         self.assertIn("可能已经扣费", facts[1])
         self.assertNotIn("HTTP", " ".join(facts))
 

@@ -167,8 +167,18 @@ from .core.tool_discovery import (
 )
 
 PLUGIN_ID = "kira_plugin_nai_studio"
-# 完成通知轮只报告结果；这句话跟在事实后面，不改工具块，缓存前缀不受影响。
-COMPLETION_HINT = "\n\n这一轮只说明结果，不要再调用工具。"
+# 接单只说明已入队；原句对齐 AIIMG，不放进固定工具定义。
+ACK_QUEUED = (
+    "已经排上队了，出图后会直接通知你；这条请求不要再提交，也不要再调用生成工具。"
+    "回用户时用你自己的话说，别把字段名或这段 JSON 念出来。"
+)
+# 完成指令只跟在本轮事实后面，不改工具块，也不持久化到会话历史。
+COMPLETION_HINT = (
+    "\n\n这一轮只说明结果，不要再调用工具。"
+    "不要调用任何工具，也不要在回复里用 <file> 或图片标签重发；只回一两句人设化的话。"
+    "只说明结果，不要描述画面内容——你看不到图，照着提示词描绘等于编造。"
+    "回用户时用你自己的话说，别把字段名或这段 JSON 念出来。"
+)
 _UNSET_INPUT = object()
 
 # The counters a connection starts with before it has been tried. ``latency``
@@ -1941,9 +1951,8 @@ class NaiStudio(BasePlugin):
             " ".join(str(request.prompt or "").split())[:120],
         ):
             warnings.append("任务已入队，但诊断日志暂不可用；请以任务页为准，请勿重复提交。")
-        # The model rewrites this into its own voice, so the fact is phrased
-        # like a note from a colleague: no ids, no status codes.
-        facts = {"状态": "已提交", "张数": count}
+        # 保留原有事实字段；已入队不代表已出图，由模型按原句自然转述。
+        facts = {"状态": "已提交", "张数": count, "下一步": ACK_QUEUED}
         if note:
             facts["说明"] = note
         if warnings:
@@ -5019,6 +5028,9 @@ class NaiStudio(BasePlugin):
                 ),
                 "\n".join(str(fact) for fact in facts),
             )
+            delivery_hint = str(extra.get("nai_studio_delivery_hint") or "").strip()
+            if delivery_hint:
+                text += f"\n\n{delivery_hint}"
             req.user_prompt.append(
                 Prompt(
                     text + COMPLETION_HINT,
@@ -5358,6 +5370,7 @@ class NaiStudio(BasePlugin):
                 extra={
                     "nai_studio_completion": True,
                     "nai_studio_facts": facts,
+                    "nai_studio_delivery_hint": self.delivery_hint(group),
                     "nai_studio_prompt_key": "result_prompt",
                 },
             ),
@@ -5373,11 +5386,66 @@ class NaiStudio(BasePlugin):
             logger.warning("完成通知发不出去 batch=%s 原因=%s", job["batch"], exc)
 
     @staticmethod
+    def generation_uncertain(job):
+        """没有未请求或未受理证据的请求中断，不能当作确定出图失败。"""
+        return (
+            job.get("state") == "uncertain"
+            and job.get("generated") is not True
+            and job.get("unaccepted") is not True
+            and not (job.get("request_started") is False and job.get("generated") is False)
+            and NaiStudio.error_kind(job.get("error")) != "no_connection"
+        )
+
+    @staticmethod
+    def delivery_hint(group):
+        """对齐 AIIMG 发送话术，只用 done 确认已送达，不推断未知结果。"""
+        if not group:
+            return ""
+        sent = sum(item.get("state") == "done" for item in group)
+        send_unknown = any(item.get("state") == "send_uncertain" for item in group)
+        generation_unknown = any(NaiStudio.generation_uncertain(item) for item in group)
+        generated = sum(
+            item.get("state") == "done" or item.get("generated") is True for item in group
+        )
+        failed = sum(
+            item.get("state") == "failed" and item.get("generated") is not True for item in group
+        )
+        if sent == len(group):
+            text = "结果已经由插件直接发到这个会话里了，就在这条消息旁边。"
+        elif sent:
+            text = "有一部分结果已经由插件直接发到这个会话里了"
+            if send_unknown:
+                text += "；还有图片发送结果未确认，可能已经送到，不要自己找文件补发。"
+            else:
+                text += "；没发出去的部分不要自己找文件补发。"
+        elif send_unknown:
+            text = "有图片发送结果未确认，可能已经送到；不能说已经发送，也不要自己找文件补发。"
+        elif any(item.get("state") in ACTIVE for item in group):
+            text = "任务还在处理中，图片尚未确认发送成功；不要提前说已出图或媒体已发送。"
+        elif generated:
+            text = (
+                f"有 {generated} 张图片已生成，但未确认发到这个会话；"
+                "不能说媒体已发送，也不要自己找文件补发。"
+            )
+        elif generation_unknown:
+            text = "本批次还有出图结果未确认的任务，不能说已经画好或确定失败。"
+        elif all(item.get("state") == "cancelled" for item in group):
+            text = "这批任务已取消，没有确认发送成功；按上面的取消和扣费事实说明。"
+        else:
+            text = "图片这次没有发出去，情况写在上面的结果信息里。"
+        if generation_unknown and (sent or generated):
+            text += "另外有出图结果未确认的任务，不要当成已经成功或确定失败。"
+        if sent and failed:
+            text += f"另外有 {failed} 张没有成功。"
+        return text
+
+    @staticmethod
     def result_facts(group, labels=None):
         """Per-image outcomes plus one batch summary, in plain words."""
         labels = labels or {}
         facts = []
         delivered = 0
+        unconfirmed = False
         for index, item in enumerate(group, 1):
             if item.get("state") == "done":
                 delivered += 1
@@ -5392,9 +5460,23 @@ class NaiStudio(BasePlugin):
                     f"第 {index} 张画好了"
                     + (f"（{'、'.join(notes)}）" if notes else "")
                 )
+            elif item.get("state") == "send_uncertain":
+                unconfirmed = True
+                facts.append(f"第 {index} 张发送结果未确认（{NaiStudio.failure_word(item)}）")
+            elif item.get("generated") is True:
+                unconfirmed = True
+                facts.append(
+                    f"第 {index} 张已生成，但未确认发送（{NaiStudio.failure_word(item)}）"
+                )
+            elif NaiStudio.generation_uncertain(item):
+                unconfirmed = True
+                facts.append(f"第 {index} 张出图结果未确认（{NaiStudio.failure_word(item)}）")
             else:
                 facts.append(f"第 {index} 张没成（{NaiStudio.failure_word(item)}）")
-        facts.append(NaiStudio.batch_summary(len(group), delivered))
+        if unconfirmed:
+            facts.append(f"共 {len(group)} 张，已确认发送 {delivered} 张")
+        else:
+            facts.append(NaiStudio.batch_summary(len(group), delivered))
         return facts
 
     @staticmethod
