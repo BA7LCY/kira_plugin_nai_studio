@@ -100,6 +100,18 @@ class Worker:
         self.semaphore = asyncio.Semaphore(self.workers)
         self.lock = None
 
+    def refresh_worker_count(self):
+        """把保存后的并发数即时生效到信号量；有任务在跑时不换，避免超限并发。"""
+        if self.tasks:
+            return False
+        workers = int(bounded(self.config.get("workers", 2), "并发数", 1, 8, integer=True))
+        if workers == self.workers:
+            return False
+        self.workers = workers
+        self.semaphore = asyncio.Semaphore(workers)
+        logger.info("并发数已按保存的设置更新：%d", workers)
+        return True
+
     def start(self):
         if self.closed:
             raise ValueError("服务已关闭，请等待插件重新加载")

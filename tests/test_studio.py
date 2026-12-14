@@ -2116,6 +2116,18 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         # capacity has to reach it without waiting for a plugin reload.
         self.assertEqual(self.plugin.worker.config["capacity"], 3)
 
+    async def test_adopting_a_saved_config_updates_worker_concurrency(self):
+        before = self.plugin.worker.workers
+        target = 1 if before != 1 else 2
+        self.plugin.adopt_config(
+            {
+                **self.plugin.plugin_cfg,
+                "queue": {**self.plugin.plugin_cfg["queue"], "workers": target},
+            }
+        )
+        self.assertEqual(self.plugin.worker.workers, target)
+        self.assertEqual(self.plugin.worker.semaphore._value, target)
+
     async def test_preview_sample_is_saved(self):
         self.plugin.plugin_cfg["access"]["allowlist"] = ["qq:tester"]
         await self.plugin.nai_sample(event(), "nai4", "guaji_nai4")

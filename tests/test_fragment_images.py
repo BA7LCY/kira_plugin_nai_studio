@@ -240,6 +240,19 @@ class FragmentImageEntryTests(unittest.IsolatedAsyncioTestCase):
         service.prepare.assert_called_once()
         chooser.assert_not_called()
 
+    async def test_inherit_uses_configured_model_defaults_not_schema_defaults(self):
+        service, chooser = self.setup_fragments()
+        # 用户把 nai4 默认值改离 schema 默认：继承判定必须看当前配置，
+        # 否则 steps/scale/sampler/size 会被误判为“已显式指定”而不继承。
+        self.plugin.plugin_cfg["nai4"].update(
+            {"steps": 20, "scale": 7, "sampler": "k_dpmpp_2m"}
+        )
+        await self.generate(self.images_event(metadata_picture()), count=2, inherit=True)
+        jobs = self.plugin.repo.jobs()
+        self.assertEqual({job["request"]["steps"] for job in jobs}, {17})
+        self.assertEqual({job["request"]["scale"] for job in jobs}, {6})
+        self.assertEqual({job["request"]["sampler"] for job in jobs}, {"k_euler"})
+
     async def test_named_vibe_and_director_use_frozen_originals_without_init_image(self):
         service, chooser = self.setup_fragments()
         first, second = fixtures.event(), fixtures.event()

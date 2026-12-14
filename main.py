@@ -1614,6 +1614,13 @@ class NaiStudio(BasePlugin):
     def option(self, section, key, default=None):
         return self.plugin_cfg.get(section, {}).get(key, default)
 
+    def model_defaults(self, model):
+        """当前用户配置的模型默认值（缺失时用 schema 默认兜底），供继承判定用。"""
+        configured = self.plugin_cfg.get(model, {})
+        if not isinstance(configured, dict):
+            configured = {}
+        return {**with_defaults({}).get(model, {}), **configured}
+
     def message(self, key, default=""):
         return str(self.option("access", key, default) or "").strip()
 
@@ -2317,7 +2324,7 @@ class NaiStudio(BasePlugin):
             if reference_data is None:
                 raise ValueError("继承参数需要附图")
             request, applied = inherit_fragment_request(
-                request, inherit_from_metadata(reference_data), with_defaults({}).get(model, {}),
+                request, inherit_from_metadata(reference_data), self.model_defaults(model),
                 size_explicit=bool(size), size_in_text=size_in_text, steps_explicit=steps is not None,
                 scale_explicit=scale is not None, seed_explicit=_seed_explicit,
             )
@@ -2631,7 +2638,7 @@ class NaiStudio(BasePlugin):
                         prepare_fragment_images, pictures, source,
                         load=partial(self._fragment_original, context.caller.owner), normalize=image_bytes,
                         store=lambda data: self.repo.reference(context.caller.owner, data),
-                        defaults=with_defaults({}).get(model, {}), size_explicit=image_options["size"] is not None,
+                        defaults=self.model_defaults(model), size_explicit=image_options["size"] is not None,
                         steps_explicit=image_options["steps"] is not None, scale_explicit=image_options["scale"] is not None,
                         seed_explicit=image_options["seed_explicit"],
                         vibe_strength=image_options["vibe_strength"], vibe_info=image_options["vibe_info"],
@@ -5744,6 +5751,9 @@ class NaiStudio(BasePlugin):
         # reload, while the page already shows the new numbers.
         if self.worker is not None:
             self.worker.config = config.get("queue") or {}
+            refresh = getattr(self.worker, "refresh_worker_count", None)
+            if callable(refresh):
+                refresh()
         forget = getattr(self.client, "forget_capabilities", None)
         if callable(forget):
             forget()
