@@ -13,6 +13,14 @@ from .invocation import CallerIdentity, DeliveryTarget, InvocationContext
 from .ports import SessionDirectory
 
 
+def session_peer_id(session):
+    """读取两代 KiraAI 会话身份字段，旧宿主仍回退到原名称。"""
+    peer_id = getattr(session, "peer_id", None)
+    if peer_id is not None:
+        return peer_id
+    return session.session_id
+
+
 @dataclass(frozen=True, slots=True)
 class OriginSnapshot:
     """只携带可信消息的不可变身份，不保留旧消息链或旧接单状态。"""
@@ -238,7 +246,7 @@ class KiraInvocationAdapter:
         )
         if getattr(event.adapter, "name", None) != context.caller.platform:
             raise ValueError("子代理聊天平台与原来源不一致")
-        group = Group(session.session_id, origin.group_name) if session.session_type == "gm" else None
+        group = Group(session_peer_id(session), origin.group_name) if session.session_type == "gm" else None
         message = KiraIMMessage(
             message_id="nai-delegated:" + event.event_id,
             self_id=context.delivery.bot_id,

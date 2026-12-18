@@ -434,7 +434,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preview["种子"], 123456789)
         self.assertEqual(preview["步数"], 10)
         self.assertEqual(preview["采样器"], "k_euler")
-        self.assertEqual(preview["尺寸"], "512x512")
+        self.assertEqual(preview["尺寸"], "832x1216")
 
         self.plugin.client.generate = AsyncMock(
             return_value=(fixtures.PNG, "primary", None, 123456789)
@@ -451,7 +451,7 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["seed"], 123456789)
         self.assertEqual(request["steps"], 10)
         self.assertEqual(request["sampler"], "k_euler")
-        self.assertEqual((request["width"], request["height"]), (512, 512))
+        self.assertEqual((request["width"], request["height"]), (832, 1216))
         self.assertEqual(request["reference"], "")
 
     async def test_inherit_says_so_when_the_picture_has_no_parameters(self):

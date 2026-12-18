@@ -12,6 +12,7 @@ from core.chat import Session, User
 from kira_plugin_nai_studio.core import focused_inpaint
 from kira_plugin_nai_studio.core.client import image_size
 from kira_plugin_nai_studio.core.domain import ImageRequest
+from kira_plugin_nai_studio.core.kira_compat import session_peer_id
 from kira_plugin_nai_studio.main import NaiStudio
 
 
@@ -39,7 +40,7 @@ class IdentityDeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
     def replace_session(self):
         old = self.event.session
         self.ctx.sessions[self.event.sid] = Session(
-            old.adapter_name, old.session_type, old.session_id, internal_id="new-session-generation",
+            old.adapter_name, old.session_type, session_peer_id(old), internal_id="new-session-generation",
         )
 
     async def generate(self):
@@ -64,6 +65,23 @@ class IdentityDeliveryHardeningTests(unittest.IsolatedAsyncioTestCase):
         state.update({"last_batch": [job["id"]], "last": job["request"]})
         self.plugin.repo.save_state(self.owner, state)
         return job
+
+    def test_session_peer_id_prefers_the_new_field(self):
+        class NewSession:
+            peer_id = "new-peer"
+
+            @property
+            def session_id(self):
+                raise AssertionError("不应读取已弃用的旧字段")
+
+        self.assertEqual(session_peer_id(NewSession()), "new-peer")
+        self.assertEqual(
+            session_peer_id(SimpleNamespace(peer_id="new-peer", session_id="old-peer")),
+            "new-peer",
+        )
+
+    def test_session_peer_id_falls_back_for_the_old_host(self):
+        self.assertEqual(session_peer_id(SimpleNamespace(session_id="old-peer")), "old-peer")
 
     async def test_direct_submit_rejects_a_replaced_session_before_queueing(self):
         self.replace_session()

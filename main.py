@@ -127,7 +127,7 @@ from .core.instructions import (
     render_prompt,
 )
 from .core.invocation import CallerIdentity
-from .core.kira_compat import KiraInvocationAdapter
+from .core.kira_compat import KiraInvocationAdapter, session_peer_id
 from .core.metadata import facts as metadata_facts
 from .core.metadata import read as read_metadata
 from .core.picture_api import PictureAPI, PictureApply
@@ -5386,7 +5386,7 @@ class NaiStudio(BasePlugin):
                 message_id="studio-" + job["batch"],
                 self_id=target["self_id"],
                 sender=User(**target["sender"]),
-                group=Group(session.session_id, target["group_name"])
+                group=Group(session_peer_id(session), target["group_name"])
                 if session.session_type == "gm"
                 else None,
                 chain=MessageChain([Text("")]),

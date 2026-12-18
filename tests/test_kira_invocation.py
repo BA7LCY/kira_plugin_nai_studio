@@ -436,7 +436,9 @@ class KiraInvocationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.ctx.config = SimpleNamespace(get_config=lambda key, default=None: default)
         self.ctx.get_plugin_inst = lambda name: None
-        self.ctx.tool_mgr = SimpleNamespace(build_tool_set=lambda: ToolSet())
+        self.ctx.tool_mgr = SimpleNamespace(
+            build_tool_set=lambda: ToolSet(), is_withdrawn=lambda _tool: False,
+        )
         self.ctx.mcp_mgr = None
         captured = []
 
