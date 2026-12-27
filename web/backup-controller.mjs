@@ -4,7 +4,9 @@ export const BACKUP_FILENAME = "nai-studio-creation.zip";
 export function validBackupInfo(value) {
   return Boolean(value && value.version === 2 && value.mode === "append"
     && ["archive_bytes", "total_bytes", "document_bytes", "entries", "compression_ratio"]
-      .every(key => Number.isSafeInteger(value[key]) && value[key] > 0));
+      .every(key => Number.isSafeInteger(value[key]) && value[key] > 0)
+    && (value.transfer_archive_bytes === undefined
+      || (Number.isSafeInteger(value.transfer_archive_bytes) && value.transfer_archive_bytes > 0)));
 }
 
 export function backupFile(file, maximum) {
@@ -31,21 +33,24 @@ export function downloadBackup(blob, filename = BACKUP_FILENAME) {
   finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000); }
 }
 
-export function createBackupController({ root, request, t, setBusy, isBusy, imported, download = downloadBackup }) {
+export function createBackupController({ root, request, t, setBusy, isBusy, imported, download = downloadBackup, transfer = null, onTransferStarted = () => {} }) {
   const get = id => root.querySelector(`#${id}`);
-  let limits = null, operation = false, loading = null, importBlocked = false;
+  let limits = null, operation = false, loading = null, importBlocked = false, transferBusy = false;
   function status(text) {
     const warning = t("backupImportUncertain");
     get("backup-status").textContent = importBlocked && !text.includes(warning)
       ? [text, warning].filter(Boolean).join(" — ") : text;
   }
   const hasGallery = () => typeof limits?.sections?.gallery === "string";
+  const archiveMaximum = () => transfer && Number.isSafeInteger(limits?.transfer_archive_bytes)
+    ? limits.transfer_archive_bytes : limits?.archive_bytes;
   function render() {
-    get("backup-export").disabled = operation || isBusy() || !limits;
-    get("backup-import").disabled = operation || isBusy() || !limits || importBlocked;
-    get("backup-file").disabled = operation || isBusy() || importBlocked;
+    const busy = operation || transferBusy || isBusy() || !limits;
+    get("backup-export").disabled = busy;
+    get("backup-import").disabled = busy || importBlocked;
+    get("backup-file").disabled = busy || importBlocked;
     get("backup-scope").textContent = t(hasGallery() ? "backupScopeGallery" : "backupScope");
-    get("backup-limit").textContent = limits ? `${t("backupLimit")} ${limits.archive_bytes / 1048576} MB` : "";
+    get("backup-limit").textContent = limits ? `${t("backupLimit")} ${archiveMaximum() / 1048576} MB` : "";
   }
   async function load() {
     if (loading) return loading;
@@ -66,12 +71,24 @@ export function createBackupController({ root, request, t, setBusy, isBusy, impo
     catch (error) { status(error.message); }
     finally { operation = false; setBusy(false); render(); }
   }
+  function exportSections() {
+    // 连接清单不含密钥；图库原图按原字节保存，只在后台声明能力后加入。
+    const sections = ["assets", "recipes", "presets", "settings", "connections"];
+    if (hasGallery()) sections.push("gallery");
+    return sections;
+  }
   async function exportArchive() {
+    if (operation || isBusy() || !limits || transferBusy) return;
+    if (transfer) {
+      transferBusy = true; render();
+      try {
+        await transfer.startExport({ kind:"backup", filename:BACKUP_FILENAME, options:{ sections:exportSections() } });
+        onTransferStarted(); transferChanged(transfer.sorted());
+      } catch (error) { status(error.message); transferBusy = false; render(); }
+      return;
+    }
     await run(async () => {
-      // 连接清单不含密钥；图库原图按原字节保存，只在后台声明能力后加入。
-      const sections = ["assets", "recipes", "presets", "settings", "connections"];
-      if (hasGallery()) sections.push("gallery");
-      const value = await request(`/creation-backup/export?sections=${sections.join(",")}`, { responseType:"blob" });
+      const value = await request(`/creation-backup/export?sections=${exportSections().join(",")}`, { responseType:"blob" });
       if (!(value instanceof Blob) || value.type !== "application/zip" || !value.size || value.size > limits.archive_bytes) throw new Error(t("backupResponseError"));
       await download(value, BACKUP_FILENAME); status(t("backupDownloaded"));
     });
@@ -80,11 +97,51 @@ export function createBackupController({ root, request, t, setBusy, isBusy, impo
     importBlocked = true;
     return new Error(`${t("backupImportUncertain")}: ${error.message || t("backupResponseError")}`);
   }
+  async function finishImport(value) {
+    get("backup-file").value = "";
+    const counts = [`${value.recipes} ${t("recipeCount")}`, `${value.assets} ${t("assetCount")}`];
+    if (Object.hasOwn(value, "gallery")) counts.push(`${value.gallery} ${t("galleryCount")}`);
+    const warning = value.applied?.applied === false ? ` — ${t("backupSettingsNotApplied")}` : "";
+    const done = `${t("backupImported")}: ${counts.join(" / ")}${warning}`;
+    status(done);
+    try { await imported?.(value); }
+    catch (error) { status(`${done} — ${t("backupRefreshFailed")}: ${error.message}`); }
+  }
+  async function completeTransfer(record) {
+    const value = record?.result;
+    if (!validBackupOutcome(value)) {
+      importBlocked = true; status(t("backupImportUncertain")); render(); return;
+    }
+    await finishImport(value);
+  }
+  function transferChanged(records = []) {
+    const active = records.some(record => record.kind === "backup" && (
+      (record.type === "upload" && ["uploading", "ready", "committing"].includes(record.state))
+      || (record.type === "download" && ["building", "downloading"].includes(record.state))));
+    if (records.some(record => record.type === "upload" && record.kind === "backup"
+      && record.state === "failed" && record.serverState === "failed")) {
+      importBlocked = true;
+    }
+    const wasBusy = transferBusy;
+    transferBusy = active;
+    if (active) status(t("backupWorking"));
+    else if (wasBusy) status(importBlocked ? t("backupImportUncertain") : "");
+    render();
+  }
   async function importArchive() {
-    if (operation || isBusy() || !limits || importBlocked) return;
+    if (operation || isBusy() || !limits || importBlocked || transferBusy) return;
     let file;
-    try { file = backupFile(get("backup-file").files?.[0], limits.archive_bytes); }
+    try { file = backupFile(get("backup-file").files?.[0], archiveMaximum()); }
     catch (error) { status(t(error.message)); return; }
+    if (transfer) {
+      transferBusy = true; render();
+      try {
+        await transfer.startUpload({ kind:"backup", file, options:{} });
+        get("backup-file").value = "";
+        onTransferStarted(); transferChanged(transfer.sorted());
+      } catch (error) { status(error.message); transferBusy = false; render(); }
+      return;
+    }
     await run(async () => {
       let value;
       try { value = await request("/creation-backup/import", { method:"POST", headers:{ "Content-Type":"application/zip" }, body:file }); }
@@ -95,18 +152,11 @@ export function createBackupController({ root, request, t, setBusy, isBusy, impo
         throw error;
       }
       if (!validBackupOutcome(value)) throw unconfirmed(new Error(t("backupResponseError")));
-      get("backup-file").value = "";
-      const counts = [`${value.recipes} ${t("recipeCount")}`, `${value.assets} ${t("assetCount")}`];
-      if (Object.hasOwn(value, "gallery")) counts.push(`${value.gallery} ${t("galleryCount")}`);
-      const warning = value.applied?.applied === false ? ` — ${t("backupSettingsNotApplied")}` : "";
-      const done = `${t("backupImported")}: ${counts.join(" / ")}${warning}`;
-      status(done);
-      try { await imported?.(value); }
-      catch (error) { status(`${done} — ${t("backupRefreshFailed")}: ${error.message}`); }
+      await finishImport(value);
     });
   }
   get("backup-export").onclick = exportArchive;
   get("backup-import").onclick = importArchive;
   render();
-  return { load, render, exportArchive, importArchive };
+  return { load, render, exportArchive, importArchive, completeTransfer, transferChanged };
 }

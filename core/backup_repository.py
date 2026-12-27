@@ -38,6 +38,9 @@ class ImportOutcome:
 
 
 class BackupRepository:
+    # Signals that per-call limits can be passed through without breaking older fakes.
+    accepts_import_limits = True
+
     def __init__(self, connect: Callable, *, clock: Callable[[], float] = time.time,
                  identity_factory: Callable[[], str] = lambda: uuid.uuid4().hex,
                  limits: BackupLimits = BackupLimits(), max_document_bytes: int = MAX_DOCUMENT_BYTES):
@@ -65,6 +68,22 @@ class BackupRepository:
             recipes = tuple(RecipeRepository._recipe(row, owner) for row in db.execute(
                 "SELECT data,revision,id,bytes FROM creation_recipes WHERE owner=? ORDER BY id", (owner,)))
         return BackupSnapshot(assets, recipes)
+
+    def iter_assets(self, owner: str):
+        """Yield one asset metadata record at a time for streaming export."""
+        valid_owner(owner)
+        with self.connect() as db:
+            db.execute("BEGIN")
+            for row in db.execute("SELECT data,revision,id FROM image_assets WHERE owner=? ORDER BY id", (owner,)):
+                yield AssetRepository._asset(row, owner, row[2])
+
+    def iter_recipes(self, owner: str):
+        """Yield one recipe at a time for streaming export."""
+        valid_owner(owner)
+        with self.connect() as db:
+            db.execute("BEGIN")
+            for row in db.execute("SELECT data,revision,id,bytes FROM creation_recipes WHERE owner=? ORDER BY id", (owner,)):
+                yield RecipeRepository._recipe(row, owner)
 
     def _identity(self, db, table, owner, preferred, allocated):
         candidate = preferred
@@ -96,8 +115,9 @@ class BackupRepository:
         raise ValueError("备份重名项过多，无法分配名称")
 
     def import_contents(self, owner: str, contents: BackupContents, *,
-                        write_image: Callable[..., str], restore_gallery: Callable | None = None) -> ImportOutcome:
-        validate_contents(owner, contents, self.limits)
+                        write_image: Callable[..., str], restore_gallery: Callable | None = None,
+                        limits: BackupLimits | None = None) -> ImportOutcome:
+        validate_contents(owner, contents, self.limits if limits is None else limits)
         if contents.gallery and restore_gallery is None:
             raise ValueError("图库导入端口未接入")
         with self.connect() as db:
@@ -141,4 +161,55 @@ class BackupRepository:
                            (owner, recipe.id, recipe.name.casefold(), recipe.revision, size, encoded))
                 RecipeRepository._remember_generation(db, owner, recipe.id, recipe.revision)
             gallery_ids = restore_gallery(contents.gallery, transaction=db) if contents.gallery else None
+            return ImportOutcome(tuple(asset_map.items()), tuple(recipe_map.items()), gallery_ids)
+
+    def import_stream(self, owner: str, staged, *, write_image: Callable[..., str],
+                      restore_gallery: Callable | None = None) -> ImportOutcome:
+        """Import a staged backup row by row while retaining the single transaction."""
+        valid_owner(owner)
+        if getattr(staged, "owner", None) != owner:
+            raise ValueError("备份归属不一致")
+        counts = staged.counts()
+        if counts.get("gallery") and restore_gallery is None:
+            raise ValueError("图库导入端口未接入")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = valid_timestamp(self.clock())
+            asset_map, recipe_map, written = {}, {}, set()
+            asset_ids, recipe_ids, asset_names, recipe_names = set(), set(), set(), set()
+            for asset, data in staged.iter_assets():
+                if asset.image_digest not in written:
+                    if write_image(owner, read_blob(data), transaction=db) != asset.image_reference:
+                        raise ValueError("导入图片存储归属不一致")
+                    written.add(asset.image_digest)
+                identity = self._identity(db, "image_assets", owner, asset.id, asset_ids)
+                asset_map[asset.id] = identity
+                name = self._name(db, "image_assets", owner, asset.name, asset_names)
+                stored = replace(asset, id=identity, name=name, revision=1, created_at=now, updated_at=now)
+                db.execute("INSERT INTO image_assets(owner,id,name_folded,image_reference,data,revision) VALUES(?,?,?,?,?,?)",
+                           (owner, stored.id, stored.name.casefold(), stored.image_reference,
+                            json.dumps(asdict(stored), ensure_ascii=False), stored.revision))
+            total = db.execute("SELECT coalesce(sum(bytes),0) FROM creation_recipes WHERE owner=?", (owner,)).fetchone()[0]
+            for recipe in staged.iter_recipes():
+                identity = self._identity(db, "creation_recipes", owner, recipe.id, recipe_ids)
+                recipe_map[recipe.id] = identity
+                name = self._name(db, "creation_recipes", owner, recipe.name, recipe_names)
+                try:
+                    inputs = RecipeInputs(image=asset_map[recipe.inputs.image] if recipe.inputs.image else "",
+                                          vibe=asset_map[recipe.inputs.vibe] if recipe.inputs.vibe else "",
+                                          director=tuple(asset_map[item] for item in recipe.inputs.director))
+                except KeyError as exc:
+                    raise ValueError("备份方案引用的素材缺失") from exc
+                stored = replace(recipe, id=identity, name=name, inputs=inputs,
+                                 revision=1, created_at=now, updated_at=now)
+                encoded = json.dumps(recipe_record(stored), ensure_ascii=False)
+                size = len(encoded.encode("utf-8"))
+                total += size
+                if total > self.max_document_bytes:
+                    raise ValueError("当前用户的方案数据超过容量限制")
+                RecipeRepository._replace_inputs(db, stored, tuple((item, 1) for item in stored.inputs.identities))
+                db.execute("INSERT INTO creation_recipes(owner,id,name_folded,revision,bytes,data) VALUES(?,?,?,?,?,?)",
+                           (owner, stored.id, stored.name.casefold(), stored.revision, size, encoded))
+                RecipeRepository._remember_generation(db, owner, stored.id, stored.revision)
+            gallery_ids = restore_gallery(staged.iter_gallery(), transaction=db) if counts.get("gallery") else None
             return ImportOutcome(tuple(asset_map.items()), tuple(recipe_map.items()), gallery_ids)

@@ -1,7 +1,7 @@
 import { assetDraft, assetUsageLine } from "./asset-model.mjs";
 
 // 控制器只持有本页草稿和请求标识，网络与公共组件由入口注入。
-export function createAssetController({ root, dialog, request, node, t, copy, confirm, setBusy, isBusy, api, language = () => "zh", prepareImage = null }) {
+export function createAssetController({ root, dialog, request, node, t, copy, confirm, setBusy, isBusy, api, language = () => "zh", prepareImage = null, transfer = null, onTransferStarted = () => {} }) {
   const get = id => root.querySelector(`#${id}`);
   const field = id => dialog.querySelector(`#${id}`);
   let items = [], offset = 0, query = "", total = 0, version = 0, pending = null, editing = null, saving = false;
@@ -82,6 +82,17 @@ export function createAssetController({ root, dialog, request, node, t, copy, co
         if (!file || !file.size || file.size > 24 * 1024 * 1024) throw new Error("assetFileError");
       }
     } catch (error) { field("asset-edit-status").textContent = t(error.message); return; }
+    if (transfer && !editing.item && !editing.galleryId) {
+      const file = field("asset-file").files[0];
+      saving = true; setBusy(true); field("asset-save").disabled = true;
+      try {
+        await transfer.startUpload({ kind:"asset", file, filename:file.name, options:draft });
+        dialog.close(); editing = null;
+        onTransferStarted();
+      } catch (error) { field("asset-edit-status").textContent = error.message; }
+      finally { saving = false; setBusy(false); field("asset-save").disabled = false; render(); }
+      return;
+    }
     saving = true; setBusy(true);
     field("asset-save").disabled = true;
     try {

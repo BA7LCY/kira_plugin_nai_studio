@@ -16,6 +16,7 @@ from .backup_format import BACKUP_SECTIONS
 from .backup_repository import ImportOutcome
 from .backup_service import DEFAULT_SECTIONS, BackupImportResult, BackupService
 from .invocation import CallerIdentity
+from .transfer_exports import TRANSFER_BACKUP_LIMITS
 
 # 段说明直接给设置页和接口自检用，顺序与备份格式层的段顺序一致。
 SECTION_LABELS = {
@@ -124,6 +125,7 @@ class BackupAPI:
                 "sections": sections,
                 "default_sections": list(DEFAULT_SECTIONS),
                 "archive_bytes": limits.archive_bytes, "total_bytes": limits.total_bytes,
+                "transfer_archive_bytes": TRANSFER_BACKUP_LIMITS.archive_bytes,
                 "document_bytes": limits.document_bytes, "entries": limits.entries,
                 "compression_ratio": limits.compression_ratio}
 
@@ -131,6 +133,8 @@ class BackupAPI:
         caller = self.actor()
         selected = self.sections(sections)
         options = {} if selected is None else {"sections": selected}
+        if getattr(self.service, "streams_export", False):
+            options["stream"] = True
         headers = {
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "Content-Disposition": 'attachment; filename="nai-studio-creation.zip"',
@@ -190,6 +194,9 @@ class BackupAPI:
                     "accepted": True, "status": "committed",
                     "message": "备份已提交到原调用者；当前身份已变化，结果详情不可返回，请勿重复导入",
                 }) from exc
+        return await self._finish_import(outcome, apply_pending)
+
+    async def _finish_import(self, outcome, apply_pending=None):
         record = outcome.record()
         if apply_pending is not None and isinstance(outcome, BackupImportResult):
             try:
@@ -200,3 +207,25 @@ class BackupAPI:
             if applied:
                 record["applied"] = dict(applied)
         return record
+
+    async def import_staged(self, source, apply_pending=None, limits=None) -> dict:
+        """导入已经落盘且可定位的文件，并沿用相同的身份、归属与导入检查。"""
+        caller = self.actor()
+        async with self.transfer:
+            self.check(caller)
+            import_file = getattr(self.service, "import_file", None)
+            if not callable(import_file):
+                raise HTTPException(500, "当前备份服务不支持分块导入")
+            outcome = await self.invoke(
+                import_file, caller, source, accepted_import=True, limits=limits
+            )
+            if not isinstance(outcome, (ImportOutcome, BackupImportResult)):
+                raise HTTPException(422, "备份导入结果格式无效")
+            try:
+                self.check(caller)
+            except HTTPException as exc:
+                raise HTTPException(409, {
+                    "accepted": True, "status": "committed",
+                    "message": "备份已提交到原调用者；当前身份已变化，结果详情不可返回，请勿重复导入",
+                }) from exc
+        return await self._finish_import(outcome, apply_pending)

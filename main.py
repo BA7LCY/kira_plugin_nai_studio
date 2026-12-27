@@ -46,7 +46,7 @@ from .core import (
 from .core.accepted_diagnostics import record_after_accept
 from .core.asset_api import AssetAPI, AssetFromGallery, AssetUpdate
 from .core.asset_service import validate_original_image
-from .core.assets import AssetMissing, asset_record
+from .core.assets import MAX_ASSET_BYTES, AssetMissing, asset_record
 from .core.attachments import candidates, local_bytes, reference
 from .core.backup_api import BackupAPI
 from .core.client import (
@@ -137,6 +137,7 @@ from .core.picture_application import (
     picture_characters,
 )
 from .core.png_metadata import SOFTWARE, attach, build_comment, read_back, source_for
+from .core.preset_stream import TRANSFER_DOCUMENT_BYTES
 from .core.recipe_api import RecipeAPI, RecipeApply, RecipeWrite
 from .core.recipe_service import application_record
 from .core.recipes import RecipeInputs, parse_recipe_inputs, recipe_record
@@ -165,6 +166,14 @@ from .core.tool_discovery import (
     reject_identity_fields,
     validate_call,
 )
+from .core.transfer_api import TransferAPI
+from .core.transfer_exports import (
+    TRANSFER_BACKUP_LIMITS,
+    build_backup_export,
+    build_gallery_export,
+    build_presets_export,
+)
+from .core.transfer_store import TransferStore
 
 PLUGIN_ID = "kira_plugin_nai_studio"
 # 接单只说明已入队；原句对齐 AIIMG，不放进固定工具定义。
@@ -1250,6 +1259,16 @@ class _BackupPresets:
     def export_entries(self):
         return self.repo.backup_preset_entries()
 
+    def iter_export_entries(self):
+        """Yield preset and fragment rows without materialising the whole library."""
+        for kind in ("presets", "fragments"):
+            for entry in self.repo.iter_preset_rows(kind):
+                yield {**entry, "kind": kind}
+
+    def merge_stream(self, records, *, limit):
+        """Merge a staged backup preset iterator inside one repository transaction."""
+        return self.repo.merge_backup_presets(records, limit=limit)
+
     def save(self, document):
         # 修订号来自本地库；真写坏了也要给一句能看懂的话，而不是让裸 int()
         # 把备份导入变成一条 500。
@@ -1352,6 +1371,7 @@ class NaiStudio(BasePlugin):
         self._preview_version = 0
         # Turns that submitted a batch and still owe the user an acknowledgement.
         self._ack_watch = {}
+        self._transfer_cleanup = None
         # Parsed connection list, cached by the serialized connection config.
         self._connection_cache = None
         # Balance and latency answer, cached by the serialized connection config so
@@ -1474,6 +1494,33 @@ class NaiStudio(BasePlugin):
             gallery=self.repo, gallery_actor=self.invocations.web_caller,
         )
         self.backup_api = BackupAPI(self.backup_service, self.invocations.web_caller)
+        self.transfer_store = TransferStore(root)
+        self.transfer_api = TransferAPI(
+            self.transfer_store,
+            self.invocations.web_caller,
+            builders={
+                "presets": lambda options, path, caller: build_presets_export(
+                    self.repo, path, options.get("ids") or None, bool(options.get("bare"))
+                ),
+                "gallery": lambda options, path, caller: build_gallery_export(
+                    self.repo, path, options.get("ids") or None
+                ),
+                "backup": lambda options, path, caller: build_backup_export(
+                    self.backup_service, caller, path, options.get("sections"),
+                    TRANSFER_BACKUP_LIMITS,
+                ),
+            },
+            commits={
+                "presets": self._commit_preset_transfer,
+                "asset": self._commit_asset_transfer,
+                "backup": self._commit_backup_transfer,
+            },
+            max_sizes={
+                "presets": TRANSFER_DOCUMENT_BYTES,
+                "asset": MAX_ASSET_BYTES,
+                "backup": TRANSFER_BACKUP_LIMITS.archive_bytes,
+            },
+        )
         self.vibe_cache = self.services.vibe_cache(self.asset_store, on_error=self._cache_error)
         try:
             self._bind_vibe_cache(self.vibe_cache)
@@ -1508,6 +1555,9 @@ class NaiStudio(BasePlugin):
             if stale_previews:
                 logger.info("removed orphan previews count=%s", stale_previews)
             self.register_global_tools()
+            self._transfer_cleanup = asyncio.create_task(
+                self.transfer_api.cleanup_periodically()
+            )
         except Exception:
             # 启动失败以前只向上抛，日志里什么都没有；先留一份完整堆栈再收尾。
             logger.exception("初始化失败，正在关闭后台任务")
@@ -1594,6 +1644,14 @@ class NaiStudio(BasePlugin):
         return {"状态": "成功", "说明": text}
 
     async def terminate(self):
+        cleanup = self._transfer_cleanup
+        self._transfer_cleanup = None
+        if cleanup is not None:
+            cleanup.cancel()
+            try:
+                await cleanup
+            except asyncio.CancelledError:
+                pass
         self.invocations.close()
         self._tool_scope_memory.clear()
         await self._ai_upscaler.close()
@@ -5656,6 +5714,114 @@ class NaiStudio(BasePlugin):
             self.adopt_config(updated)
             self.forget_changed_health(current, config)
         return {"applied": True, "revision": revision(updated)}
+
+    async def _transfer_json(self, request: Request):
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(422, "请求体需为有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "请求体需为 JSON 对象")
+        return payload
+
+    async def _commit_preset_transfer(self, meta, path, caller):
+        options = meta.get("options") or {}
+        replace = bool(options.get("replace"))
+        default_model = str(options.get("default_model") or "nai4")
+        async with self.presets_lock:
+            result = await asyncio.to_thread(
+                self.repo.import_preset_stream, path, replace=replace,
+                default_model=default_model,
+            )
+            if replace:
+                await asyncio.to_thread(self.repo.purge_orphan_previews, 0)
+        return result
+
+    async def _commit_asset_transfer(self, meta, path, caller):
+        options = meta.get("options") or {}
+        name = str(options.get("name") or meta.get("filename") or "素材")
+        mode = str(options.get("mode") or "image")
+        tags = options.get("tags") or ()
+        if isinstance(tags, str):
+            tags = tuple(part.strip() for part in tags.split(",") if part.strip())
+        elif isinstance(tags, (list, tuple)):
+            tags = tuple(str(part) for part in tags)
+        else:
+            tags = ()
+        data = await asyncio.to_thread(Path(path).read_bytes)
+        asset = await asyncio.to_thread(
+            self.asset_service.save_image,
+            caller,
+            data,
+            name,
+            description=str(options.get("description") or ""),
+            favorite=bool(options.get("favorite")),
+            tags=tags,
+            mode=mode,
+        )
+        return asset_record(asset)
+
+    async def _commit_backup_transfer(self, meta, path, caller):
+        baseline = revision(self.plugin_cfg)
+        async with self.presets_lock:
+            with open(path, "rb") as source:
+                record = await self.backup_api.import_staged(
+                    source,
+                    apply_pending=lambda result: self.apply_backup_pending(result, baseline),
+                    limits=TRANSFER_BACKUP_LIMITS,
+                )
+        record.pop("pending_settings", None)
+        record.pop("pending_connections", None)
+        return record
+
+    @register.api(method="GET", path="/transfers/uploads", auth=True)
+    async def api_transfer_uploads(self, kind: str | None = None):
+        return await self.transfer_api.list_uploads(kind)
+
+    @register.api(method="POST", path="/transfers/uploads", auth=True)
+    async def api_transfer_upload_create(self, request: Request):
+        return await self.transfer_api.create_upload(await self._transfer_json(request))
+
+    @register.api(method="GET", path="/transfers/uploads/{identity}", auth=True)
+    async def api_transfer_upload_get(self, identity: str):
+        return await self.transfer_api.upload_status(identity)
+
+    @register.api(method="PUT", path="/transfers/uploads/{identity}/chunks/{index}", auth=True)
+    async def api_transfer_upload_chunk(self, identity: str, index: int, request: Request,
+                                        sha256: str | None = None):
+        return await self.transfer_api.upload_chunk(identity, index, request, sha256)
+
+    @register.api(method="POST", path="/transfers/uploads/{identity}/commit", auth=True)
+    async def api_transfer_upload_commit(self, identity: str):
+        return await self.transfer_api.commit_upload(identity)
+
+    @register.api(method="DELETE", path="/transfers/uploads/{identity}", auth=True)
+    async def api_transfer_upload_delete(self, identity: str):
+        return await self.transfer_api.delete_upload(identity)
+
+    @register.api(method="GET", path="/transfers/exports", auth=True)
+    async def api_transfer_exports(self, kind: str | None = None):
+        return await self.transfer_api.list_exports(kind)
+
+    @register.api(method="POST", path="/transfers/exports", auth=True)
+    async def api_transfer_export_create(self, request: Request):
+        return await self.transfer_api.create_export(await self._transfer_json(request))
+
+    @register.api(method="GET", path="/transfers/exports/{identity}", auth=True)
+    async def api_transfer_export_get(self, identity: str):
+        return await self.transfer_api.export_status(identity)
+
+    @register.api(method="GET", path="/transfers/exports/{identity}/download", auth=True)
+    async def api_transfer_export_download(self, identity: str, request: Request):
+        return await self.transfer_api.download_export(identity, request)
+
+    @register.api(method="POST", path="/transfers/exports/{identity}/retry", auth=True)
+    async def api_transfer_export_retry(self, identity: str):
+        return await self.transfer_api.retry_export(identity)
+
+    @register.api(method="DELETE", path="/transfers/exports/{identity}", auth=True)
+    async def api_transfer_export_delete(self, identity: str):
+        return await self.transfer_api.delete_export(identity)
 
     @register.api(method="GET", path="/recipes", auth=True)
     async def api_recipes(self, query: str = "", offset: int = 0, limit: int = 40):

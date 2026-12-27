@@ -233,7 +233,7 @@ class BackupHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_export_joins_before_unlock_and_remains_cancelled(self):
         entered, release = Event(), Event()
 
-        def export(_caller, output):
+        def export(_caller, output, **options):
             entered.set()
             if not release.wait(5):
                 raise AssertionError("合成导出屏障没有释放")

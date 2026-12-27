@@ -752,6 +752,33 @@ a:focus-visible,
 #backup-file { max-width:100%; min-width:0; }
 #backup-status { overflow-wrap:anywhere; }
 @media(max-width:600px) { .backup-actions { align-items:stretch; } .backup-actions label { flex-basis:100%; } }
+.transfer-open { position:relative; flex:none; min-height:32px; padding:5px 10px; font-size:12.5px; }
+.transfer-open + .version { margin-left:0; }
+.transfer-badge { min-width:18px; padding:1px 5px; border-radius:999px; background:var(--accent); color:var(--bg); font-size:11px; line-height:1.4; text-align:center; }
+.transfer-badge[hidden] { display:none; }
+.transfer-dialog { width:min(720px,calc(100% - 28px)); }
+.transfer-toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:12px 0; color:var(--muted); font-size:12px; }
+.transfer-toolbar button { min-height:30px; padding:5px 10px; }
+.transfer-list { display:flex; flex-direction:column; gap:10px; max-height:50vh; overflow:auto; }
+.transfer-card { min-width:0; padding:12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); }
+.transfer-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
+.transfer-title { min-width:0; display:flex; flex-direction:column; gap:2px; }
+.transfer-title strong { overflow-wrap:anywhere; }
+.transfer-kind { color:var(--muted); font-size:12px; }
+.transfer-state { flex:none; color:var(--muted); font-size:12px; }
+.transfer-state.done { color:var(--accent); }
+.transfer-state.failed { color:var(--danger); }
+.transfer-progress { height:8px; margin:10px 0 6px; overflow:hidden; border-radius:999px; background:var(--line); }
+.transfer-progress span { display:block; height:100%; background:var(--accent); transition:width .2s; }
+.transfer-progress.unknown span { animation:transfer-pulse 1.2s ease-in-out infinite; }
+@keyframes transfer-pulse { 0%,100% { opacity:.35; } 50% { opacity:.9; } }
+.transfer-meta { display:flex; justify-content:space-between; gap:8px; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+.transfer-error { margin:6px 0 0; color:var(--danger); overflow-wrap:anywhere; }
+.transfer-card-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.transfer-card-actions button { min-height:30px; padding:5px 10px; }
+#transfer-status { min-height:1.5em; overflow-wrap:anywhere; }
+#import-file-name { overflow-wrap:anywhere; }
+@media(max-width:600px) { .backup-actions { align-items:stretch; } .backup-actions label { flex-basis:100%; } .appbar { gap:10px; padding:10px 14px; } .transfer-open span[data-i18n] { display:none; } }
 
 /* 小屏闲置批量栏不占位，选择状态仍由原控制器决定。 */
 @media(max-width:1200px) {

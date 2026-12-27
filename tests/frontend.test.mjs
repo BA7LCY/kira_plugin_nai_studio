@@ -570,7 +570,7 @@ test("assets scroll and real entry wires all ownership components without early 
 async function requestFixture(fetch) {
   const source = await readFile(new URL("../web/studio.js", import.meta.url), "utf8");
   const start = source.indexOf("async function request(path, options = {})");
-  const end = source.indexOf("const assetController =", start);
+  const end = source.indexOf("const transferClient =", start);
   assert.ok(start >= 0 && end > start);
   return new Function("fetch", `
     const API = "/synthetic", REQUEST_TIMEOUT = 120000, t = key => key;

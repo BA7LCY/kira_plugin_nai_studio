@@ -27,7 +27,9 @@ from .backup_format import (
     connection_record,
     decode_backup,
     decode_backup_file,
+    decode_backup_file_stream,
     encode_backup_v2,
+    encode_backup_v2_stream,
     settings_snapshot,
 )
 from .backup_repository import BackupSnapshot, ImportOutcome
@@ -109,6 +111,8 @@ class BackupService:
     presets 与 settings 端口都可缺省：缺省时导出只带素材与方案，导入只接受
     素材与方案两段。需要这些段时才接线。
     """
+
+    streams_export = True
 
     def __init__(self, store: BackupStore, images: AssetImages, *, validate_image: Callable[[bytes], object],
                  image_dimensions: Callable[[bytes], tuple[int, int]], limits: BackupLimits = BackupLimits(),
@@ -226,10 +230,11 @@ class BackupService:
             return False
         return True
 
-    def _gallery_contents(self, caller, images, checked, stage) -> tuple[tuple[GalleryImage, BackupBlob], ...]:
+    def _gallery_contents(self, caller, images, checked, stage, limits=None) -> tuple[tuple[GalleryImage, BackupBlob], ...]:
+        limits = self.limits if limits is None else limits
         gallery = self._require_gallery(caller)
-        maximum = min(self.limits.section_items, self.limits.entries - 1)
-        indexes = gallery.gallery_snapshot(maximum=maximum, document_bytes=self.limits.document_bytes)
+        maximum = min(limits.section_items, limits.entries - 1)
+        indexes = gallery.gallery_snapshot(maximum=maximum, document_bytes=limits.document_bytes)
         if not isinstance(indexes, tuple) or len(indexes) > maximum:
             raise ValueError("图库备份返回了无效快照")
         result, total = [], sum(len(data) for data in images.values())
@@ -251,7 +256,7 @@ class BackupService:
             digest = hashlib.sha256(raw).hexdigest()
             if digest not in images:
                 total += len(raw)
-                if total > self.limits.total_bytes:
+                if total > limits.total_bytes:
                     raise ValueError("图库原件总大小超过备份限制")
                 images[digest] = stage.add(raw)
             elif not images[digest].matches(raw):
@@ -270,19 +275,148 @@ class BackupService:
         self._require_gallery(caller)
         return tuple(result)
 
+    def _can_stream_export(self, sections) -> bool:
+        wanted = set(self.sections(sections))
+        if "recipes" in wanted and "assets" not in wanted:
+            return False
+        if wanted & {"assets", "recipes"}:
+            if not (callable(getattr(self.store, "iter_assets", None)) and callable(getattr(self.store, "iter_recipes", None))):
+                return False
+        if "presets" in wanted and not callable(getattr(self.presets, "iter_export_entries", None)):
+            return False
+        if "gallery" in wanted and not callable(getattr(self.gallery, "iter_gallery_snapshot", None)):
+            return False
+        return True
+
+    def _iter_preset_entries(self):
+        if self.presets is None:
+            raise ValueError("备份包含预设，请先接入预设库再导出")
+        export = getattr(self.presets, "iter_export_entries", None)
+        if callable(export):
+            yield from export()
+        else:
+            yield from self._preset_entries()
+
+    def _export_stream(self, caller, owner, output, stage, sections, limits):
+        """Write a v2 archive from row iterators without retaining the whole backup."""
+        wanted = set(self.sections(sections))
+        if "gallery" in wanted:
+            self._require_gallery(caller)
+        if "recipes" in wanted and "assets" not in wanted:
+            raise ValueError("导出方案时要同时导出素材，方案引用的原图不能省略")
+        checked, images = {}, {}
+        total = 0
+
+        def assets():
+            nonlocal total
+            if "assets" not in wanted:
+                return
+            for asset in self.store.iter_assets(owner):
+                if not isinstance(asset, ImageAsset) or asset.owner != owner:
+                    raise ValueError("备份素材归属不一致")
+                if asset.image_digest not in images:
+                    total += asset.byte_size
+                    if total > limits.total_bytes:
+                        raise ValueError("备份原图总大小超过限制")
+                    try:
+                        with self.images.reference_path(asset.image_reference).open("rb") as source:
+                            raw = source.read(MAX_ASSET_BYTES + 1)
+                    except OSError as exc:
+                        raise ValueError("备份素材原图已丢失或无法读取") from exc
+                    if len(raw) != asset.byte_size:
+                        raise ValueError("备份原图大小或摘要不一致")
+                    blob = stage.add(raw)
+                    self._validate(asset, blob, checked, raw=raw)
+                    images[asset.image_digest] = blob
+                    del raw
+                data = images[asset.image_digest]
+                self._validate(asset, data, checked)
+                yield asset, data
+
+        def recipes():
+            if "recipes" not in wanted:
+                return
+            for recipe in self.store.iter_recipes(owner):
+                if not isinstance(recipe, CreationRecipe) or recipe.owner != owner:
+                    raise ValueError("备份方案归属不一致")
+                yield recipe
+
+        def gallery():
+            nonlocal total
+            if "gallery" not in wanted:
+                return
+            port = self._require_gallery(caller)
+            maximum = min(limits.section_items, limits.entries - 1)
+            for index in port.iter_gallery_snapshot(maximum=maximum, document_bytes=limits.document_bytes):
+                if not isinstance(index, dict):
+                    raise ValueError("图库备份索引无效")
+                path = port.image_path(index.get("id"))
+                try:
+                    before = path.stat()
+                    with path.open("rb") as source:
+                        raw = source.read(MAX_ASSET_BYTES + 1)
+                    after = path.stat()
+                except OSError as exc:
+                    raise ValueError("图库原件已丢失或无法读取，请重新导出") from exc
+                if (before.st_mtime_ns, before.st_size, before.st_ino) != (after.st_mtime_ns, after.st_size, after.st_ino):
+                    raise ValueError("图库原件正在改变，请重新导出")
+                if not raw or len(raw) > MAX_ASSET_BYTES:
+                    raise ValueError("图库原件大小超过限制")
+                digest = hashlib.sha256(raw).hexdigest()
+                if digest not in images:
+                    total += len(raw)
+                    if total > limits.total_bytes:
+                        raise ValueError("图库原件总大小超过备份限制")
+                    images[digest] = stage.add(raw)
+                elif not images[digest].matches(raw):
+                    raise ValueError("图库原件摘要冲突")
+                data = images[digest]
+                key = id(data), digest
+                if key not in checked:
+                    validate_original_image(raw, self.validate_image)
+                    checked[key] = self.image_dimensions(raw)
+                record = GalleryImage.from_index(index, raw, checked[key])
+                del raw
+                self._validate(record, data, checked)
+                if port.gallery_index(record.id) != index:
+                    raise ValueError("图库索引正在改变，请重新导出")
+                yield record, data
+
+        presets = self._iter_preset_entries() if "presets" in wanted else ()
+        settings = None
+        connections: tuple[dict, ...] = ()
+        if wanted & {"settings", "connections"}:
+            config = self._config()
+            if "settings" in wanted:
+                settings = settings_snapshot(config)
+            if "connections" in wanted:
+                connections = self._connections(config)
+        return encode_backup_v2_stream(owner, assets=assets(), recipes=recipes(), presets=presets,
+                                       settings=settings, connections=connections, gallery=gallery(),
+                                       limits=limits, output=output)
+
     def export(self, caller: CallerIdentity, *, sections: str | Sequence[str] | None = None) -> bytes:
         """按需导出指定段；导出文件始终是当前的 v2 格式。"""
         with io.BytesIO() as output:
             self.export_to(caller, output, sections=sections)
             return output.getvalue()
 
-    def export_to(self, caller: CallerIdentity, output, *, sections: str | Sequence[str] | None = None) -> int:
-        """将验证后的原件写入可定位的输出，避免为 HTTP 构造整份 ZIP 字节。"""
-        owner = self._owner(caller)
-        with tempfile.TemporaryFile() as staging:
-            return self._export(caller, owner, output, BlobStage(staging, owner), sections)
+    def export_to(self, caller: CallerIdentity, output, *, sections: str | Sequence[str] | None = None,
+                  limits: BackupLimits | None = None, stream: bool = False) -> int:
+        """将验证后的原件写入可定位的输出，避免为 HTTP 构造整份 ZIP 字节。
 
-    def _export(self, caller, owner, output, stage, sections):
+        旧调用默认仍走快照校验；大文件传输入口显式要求流式导出。
+        """
+        owner = self._owner(caller)
+        limits = self.limits if limits is None else limits
+        with tempfile.TemporaryFile() as staging:
+            stage = BlobStage(staging, owner)
+            if stream and self._can_stream_export(sections):
+                return self._export_stream(caller, owner, output, stage, sections, limits)
+            return self._export(caller, owner, output, stage, sections, limits)
+
+    def _export(self, caller, owner, output, stage, sections, limits=None):
+        limits = self.limits if limits is None else limits
         wanted = set(self.sections(sections))
         if "gallery" in wanted:
             self._require_gallery(caller)
@@ -292,7 +426,7 @@ class BackupService:
         if (not isinstance(snapshot, BackupSnapshot) or not isinstance(snapshot.assets, tuple)
                 or not isinstance(snapshot.recipes, tuple)):
             raise ValueError("备份存储返回了无效快照")
-        if wanted & {"assets", "recipes"} and len(snapshot.assets) + len(snapshot.recipes) > self.limits.entries - 1:
+        if wanted & {"assets", "recipes"} and len(snapshot.assets) + len(snapshot.recipes) > limits.entries - 1:
             raise ValueError("备份记录超过条目限制")
         if "recipes" in wanted and any(not isinstance(recipe, CreationRecipe) or recipe.owner != owner
                                        for recipe in snapshot.recipes):
@@ -303,7 +437,7 @@ class BackupService:
                 raise ValueError("备份素材归属不一致")
             if asset.image_digest not in images:
                 total += asset.byte_size
-                if total > self.limits.total_bytes:
+                if total > limits.total_bytes:
                     raise ValueError("备份原图总大小超过限制")
                 try:
                     with self.images.reference_path(asset.image_reference).open("rb") as source:
@@ -329,9 +463,9 @@ class BackupService:
                 settings = settings_snapshot(config)
             if "connections" in wanted:
                 connections = self._connections(config)
-        gallery = self._gallery_contents(caller, images, checked, stage) if "gallery" in wanted else ()
+        gallery = self._gallery_contents(caller, images, checked, stage, limits) if "gallery" in wanted else ()
         contents = BackupContents(tuple(assets), recipes, presets, settings, connections, gallery)
-        return encode_backup_v2(owner, contents, limits=self.limits, output=output)
+        return encode_backup_v2(owner, contents, limits=limits, output=output)
 
     def _write_image(self, owner, data, *, transaction=None):
         identity = owned_digest(owner, data)
@@ -472,14 +606,75 @@ class BackupService:
         contents = decode_backup(owner, data, limits=self.limits)
         return self._import_contents(caller, owner, contents)
 
-    def import_file(self, caller: CallerIdentity, source) -> ImportOutcome | BackupImportResult:
+    def _can_stream_import(self) -> bool:
+        if not callable(getattr(self.store, "import_stream", None)):
+            return False
+        if self.presets is not None and not callable(getattr(self.presets, "merge_stream", None)):
+            return False
+        if self.gallery is not None and not callable(getattr(self.gallery, "restore_gallery_stream", None)):
+            return False
+        return True
+
+    def _merge_presets_stream(self, records, *, limit) -> PresetMerge:
+        if self.presets is None:
+            raise ValueError("备份包含预设，请先接入预设库再导入")
+        merge = getattr(self.presets, "merge_stream", None)
+        if not callable(merge):
+            return self._merge_presets(tuple(records))
+        result = merge(records, limit=limit)
+        if isinstance(result, PresetMerge):
+            return result
+        if isinstance(result, dict):
+            warnings = result.get("warnings", ())
+            if not isinstance(warnings, (list, tuple)):
+                warnings = ()
+            try:
+                return PresetMerge(int(result.get("added", 0)), int(result.get("skipped", 0)),
+                                   int(result.get("renamed", 0)),
+                                   tuple(str(item).strip() for item in warnings if str(item).strip()))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("预设库返回了无效合并结果") from exc
+        raise ValueError("预设库返回了无效合并结果")
+
+    def _import_staged(self, caller, owner, staged):
+        counts = staged.counts()
+        if counts.get("gallery"):
+            self._require_gallery(caller)
+        checked = {}
+        for asset, image in staged.iter_assets():
+            self._validate(asset, image, checked)
+        for record, image in staged.iter_gallery():
+            self._validate(record, image, checked)
+        merged = (self._merge_presets_stream(staged.iter_presets(), limit=staged.limits.document_bytes)
+                  if counts.get("presets") else PresetMerge())
+        if counts.get("gallery"):
+            def restore(records, *, transaction):
+                return self._require_gallery(caller).restore_gallery_stream(records, transaction=transaction)
+            outcome = self.store.import_stream(owner, staged, write_image=self._write_image, restore_gallery=restore)
+        else:
+            outcome = self.store.import_stream(owner, staged, write_image=self._write_image)
+        if staged.settings is None and not staged.connections and not counts.get("presets"):
+            return outcome
+        settings = dict(staged.settings) if staged.settings is not None else None
+        return BackupImportResult(outcome, merged, settings, tuple(dict(item) for item in staged.connections))
+
+    def import_file(self, caller: CallerIdentity, source, *,
+                    limits: BackupLimits | None = None) -> ImportOutcome | BackupImportResult:
         """图片验证完毕后逐张进入原事务，暂存文件不进入持久存储。"""
         owner = self._owner(caller)
+        limits = self.limits if limits is None else limits
         with tempfile.TemporaryFile() as staging:
-            contents = decode_backup_file(owner, source, staging, limits=self.limits)
-            return self._import_contents(caller, owner, contents)
+            if self._can_stream_import():
+                staged = decode_backup_file_stream(owner, source, staging, limits=limits)
+                try:
+                    return self._import_staged(caller, owner, staged)
+                finally:
+                    staged.close()
+            contents = decode_backup_file(owner, source, staging, limits=limits)
+            return self._import_contents(caller, owner, contents, limits=limits)
 
-    def _import_contents(self, caller, owner, contents):
+    def _import_contents(self, caller, owner, contents, *, limits=None):
+        limits = self.limits if limits is None else limits
         if contents.gallery:
             self._require_gallery(caller)
         # 全部图片先校验；格式或尺寸错误不产生数据库记录或新文件。
@@ -490,12 +685,14 @@ class BackupService:
             self._validate(record, image, checked)
         # 预设先合并：保存失败时素材与方案还没写入，重试不会留下重复记录。
         merged = self._merge_presets(contents.presets) if contents.presets else PresetMerge()
+        extra = {"limits": limits} if getattr(self.store, "accepts_import_limits", False) else {}
         if contents.gallery:
             def restore(records, *, transaction):
                 return self._require_gallery(caller).restore_gallery(records, transaction=transaction)
-            outcome = self.store.import_contents(owner, contents, write_image=self._write_image, restore_gallery=restore)
+            outcome = self.store.import_contents(owner, contents, write_image=self._write_image,
+                                                 restore_gallery=restore, **extra)
         else:
-            outcome = self.store.import_contents(owner, contents, write_image=self._write_image)
+            outcome = self.store.import_contents(owner, contents, write_image=self._write_image, **extra)
         if contents.settings is None and not contents.connections and not contents.presets:
             return outcome
         settings = dict(contents.settings) if contents.settings is not None else None

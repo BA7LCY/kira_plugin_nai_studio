@@ -28,6 +28,7 @@
         <button type="button" role="tab" class="nav-item" id="tab-button-gallery" data-tab="gallery" aria-selected="false" aria-controls="tab-gallery"><i data-lucide="images"></i><span>画廊</span></button>
         <button type="button" role="tab" class="nav-item" id="tab-button-settings" data-tab="settings" aria-selected="false" aria-controls="tab-settings"><i data-lucide="settings"></i><span>设置</span></button>
       </nav>
+      <button id="transfer-open" type="button" class="transfer-open" title="传输"><i data-lucide="arrow-down-up"></i><span data-i18n="transferOpen">传输</span><span id="transfer-badge" class="transfer-badge" hidden></span></button>
       <span id="version" class="version"></span>
     </header>
     <main class="main">
@@ -376,6 +377,8 @@
       </div>
       <input type="file" id="import-file" accept=".json,application/json" hidden>
       <textarea id="import-text" rows="8" aria-label="预设 JSON" placeholder="粘贴原有预设 JSON" autofocus></textarea>
+      <p id="import-file-name" class="field-hint"></p>
+      <p class="field-hint" data-i18n="importFileHint">选择 JSON 文件会分块上传，网络中断或页面刷新后可在“传输”里继续；粘贴文本仍按原方式导入。</p>
       <p id="import-error" role="alert"></p>
       <div class="import-folder">
         <label for="import-path" data-i18n="folderImport">从本机文件夹导入（presets.json + previews/）</label>
@@ -428,6 +431,16 @@
       <p id="recipe-edit-status" role="status"></p>
       <div class="dialog-actions"><button id="recipe-reload" type="button" hidden data-i18n="reload">重新读取</button><button id="recipe-cancel" type="button" data-i18n="cancel">取消</button><button id="recipe-save" type="submit" class="primary" data-i18n="save">保存</button></div>
     </form>
+  </dialog>
+  <dialog id="transfer-dialog" class="transfer-dialog" aria-labelledby="transfer-title">
+    <div class="dialog-title"><h2 id="transfer-title" data-i18n="transferTitle">传输</h2><button id="transfer-close" type="button" class="icon-button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button></div>
+    <p class="field-hint" data-i18n="transferHint">大文件会分块并行传输。关闭页面或重启插件后，进度仍保存在本机；上传若缺少原文件，会提示重新选择。</p>
+    <div class="transfer-toolbar"><span id="transfer-count"></span><button id="transfer-clean" type="button" data-i18n="transferClean">清除已完成</button></div>
+    <div id="transfer-list" class="transfer-list"></div>
+    <p id="transfer-empty" class="field-hint" data-i18n="transferEmpty">暂无传输记录</p>
+    <input type="file" id="transfer-source" hidden>
+    <p id="transfer-status" role="status" aria-live="polite"></p>
+    <div class="dialog-actions"><button id="transfer-done" type="button" class="primary" data-i18n="close">关闭</button></div>
   </dialog>
   <div id="toast" popover="manual" role="status" aria-live="polite" aria-atomic="true" hidden></div>
   <div id="export-menu" class="export-menu" hidden>

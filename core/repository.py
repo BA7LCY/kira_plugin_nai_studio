@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -40,6 +41,7 @@ from .fragment_repository import accept_fragments, initialize_fragment_schema
 from .fragment_service import PreparedFragments
 from .gallery_backup import GalleryImage, gallery_index_record
 from .gallery_query import GalleryQuery, index_text, search_text
+from .preset_stream import TRANSFER_DOCUMENT_BYTES, read_preset_document
 from .recipe_repository import initialize_recipe_schema
 from .search import PictureSearch, normalized_handle
 
@@ -52,6 +54,8 @@ PAGE_CATEGORIES = ("style", *CATEGORIES)
 # plain ``ORDER BY position`` reproduces the document's preset-then-fragment
 # order without materialising both lists.
 FRAGMENT_BASE = 1_000_000
+# Keep backup preset identifiers identical to the validated v2 archive format.
+_PRESET_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 # Read-only connections map the database instead of issuing one syscall per
 # 4 KiB page; at tens of thousands of rows that alone is the difference
 # between a ~15 ms and a ~5 ms filtered scan.
@@ -465,10 +469,12 @@ class Repository:
         return revision + 1
 
     @staticmethod
-    def _guard_bytes(total):
-        if total > MAX_DOCUMENT_BYTES:
+    def _guard_bytes(total, limit=None):
+        if limit is None:
+            limit = MAX_DOCUMENT_BYTES
+        if total > limit:
             raise ValueError(
-                f"预设数据超过 {MAX_DOCUMENT_BYTES // 1024 // 1024}MB，请分批保存"
+                f"预设数据超过 {limit // 1024 // 1024}MB，请分批保存"
             )
 
     @staticmethod
@@ -1322,6 +1328,306 @@ class Repository:
             "revision": saved,
             "presets": counts.get("presets", 0),
             "fragments": counts.get("fragments", 0),
+        }
+
+    def iter_preset_rows(self, kind, ids=None):
+        """Yield one stored entry at a time in document order for streaming export."""
+        wanted = None if ids is None else {str(value) for value in ids if value}
+        if wanted is not None and not wanted:
+            return
+        with self.connect() as db:
+            db.execute("BEGIN")
+            if wanted is None:
+                rows = db.execute(
+                    "SELECT data FROM preset_rows WHERE kind=? ORDER BY position", (kind,)
+                )
+                for (data,) in rows:
+                    yield self._parse_row(kind, data)
+            else:
+                rows = db.execute(
+                    "SELECT id, data FROM preset_rows WHERE kind=? ORDER BY position", (kind,)
+                )
+                for identity, data in rows:
+                    if identity in wanted:
+                        yield self._parse_row(kind, data)
+
+    def iter_gallery_rows(self, ids=None):
+        """Yield gallery items whose original still exists, with its file path."""
+        wanted = None if ids is None else {str(value) for value in ids if value}
+        if wanted is not None and not wanted:
+            return
+        with self.connect() as db:
+            db.execute("BEGIN")
+            rows = db.execute("SELECT id, data FROM tasks ORDER BY created DESC, id DESC")
+            for identity, data in rows:
+                if wanted is not None and identity not in wanted:
+                    continue
+                try:
+                    job = json.loads(data)
+                except (TypeError, ValueError):
+                    continue
+                path = self.image_path(identity)
+                if not path.is_file():
+                    continue
+                yield self._gallery_item(job), path
+
+    def iter_gallery_snapshot(self, *, maximum: int, document_bytes: int):
+        """Yield gallery backup indexes one at a time without retaining every row."""
+        if type(maximum) is not int or maximum < 0 or type(document_bytes) is not int or document_bytes < 1:
+            raise ValueError("图库备份限额无效")
+        count, size = 0, 0
+        with self.connect() as db:
+            db.execute("BEGIN")
+            for row in db.execute("SELECT id,owner,created,favorite,data FROM tasks ORDER BY id"):
+                if not self.image_path(row[0]).is_file():
+                    continue
+                if count >= maximum:
+                    raise ValueError("图库备份超过数量限制")
+                index = self._gallery_stored_index(row)
+                size += len(json.dumps(index, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                if size > document_bytes:
+                    raise ValueError("图库索引超过备份文档大小限制")
+                count += 1
+                yield index
+
+    def merge_backup_presets(self, records, *, limit=None):
+        """Merge backup presets row by row, preserving the legacy conflict rules."""
+        if limit is None:
+            limit = MAX_DOCUMENT_BYTES
+        self._forget_cache()
+        added = skipped = renamed = 0
+        warnings = []
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            total = self._stored_bytes(db)
+            caches = {"presets": {}, "fragments": {}}
+            tails = {}
+            for kind in ("presets", "fragments"):
+                base = 0 if kind == "presets" else FRAGMENT_BASE
+                (tail,) = db.execute("SELECT MAX(position) FROM preset_rows WHERE kind=?", (kind,)).fetchone()
+                tails[kind] = tail if tail is not None else base - 1
+
+            def fresh_identity():
+                for _ in range(64):
+                    identity = uuid.uuid4().hex
+                    if db.execute("SELECT 1 FROM preset_rows WHERE id=? LIMIT 1", (identity,)).fetchone() is None:
+                        return identity
+                raise ValueError("预设编号生成失败，请重新导入")
+
+            for record in records:
+                if not isinstance(record, dict):
+                    raise ValueError("备份预设记录需为对象")
+                kind = record.get("kind", "presets")
+                if kind not in ("presets", "fragments"):
+                    raise ValueError("备份预设类型无效")
+                entry = {key: value for key, value in record.items() if key != "kind"}
+                name = str(entry.get("name", "")).strip() or "未命名"
+                entry["name"] = name
+                changed = False
+                identity = entry.get("id")
+                existing = None
+                if isinstance(identity, str) and identity:
+                    existing = db.execute("SELECT kind,name FROM preset_rows WHERE id=? LIMIT 1", (identity,)).fetchone()
+                if existing is not None:
+                    if existing[0] == kind and str(existing[1]).strip().casefold() == name.casefold():
+                        skipped += 1
+                        warnings.append(f"预设“{name}”已存在，已跳过")
+                        continue
+                    entry["id"] = fresh_identity()
+                    changed = True
+                    warnings.append(f"预设“{name}”的编号已被占用，导入时改用新编号")
+                if not isinstance(entry.get("id"), str) or not _PRESET_ID.fullmatch(entry["id"]):
+                    entry["id"] = fresh_identity()
+                    changed = True
+                chosen = self._free_name(db, caches[kind], kind, entry)
+                if chosen["name"].casefold() != name.casefold():
+                    changed = True
+                    warnings.append(f"预设“{name}”重名，导入为“{chosen['name']}”")
+                if changed:
+                    renamed += 1
+                if kind == "presets":
+                    entry = asdict(Preset.parse(chosen))
+                else:
+                    entry = fragment_record(Fragment.parse(chosen))
+                tails[kind] += 1
+                total += self._insert_row(db, kind, entry, tails[kind])
+                self._guard_bytes(total, limit)
+                added += 1
+            saved = self._bump(db, None, total) if added else self._revision(db)
+        return {"revision": saved, "added": added, "skipped": skipped, "renamed": renamed,
+                "warnings": tuple(warnings)}
+
+    def restore_gallery_stream(self, records, *, transaction: sqlite3.Connection):
+        """Restore gallery records one at a time and remove new files on failure."""
+        allocated, mapping, written = set(), [], []
+        now = time.time()
+        try:
+            for record, data in records:
+                if not isinstance(record, GalleryImage) or not isinstance(data, (bytes, BackupBlob)):
+                    raise ValueError("图库导入记录无效")
+                if len(data) != record.byte_size or blob_digest(data) != record.image_digest:
+                    raise ValueError("图库原图摘要或大小不一致")
+                identity = record.id
+                for _ in range(32):
+                    if identity not in allocated and not self._gallery_original_exists(identity) and transaction.execute(
+                        "SELECT 1 FROM tasks WHERE id=?", (identity,)
+                    ).fetchone() is None:
+                        break
+                    identity = uuid.uuid4().hex
+                else:
+                    raise ValueError("无法分配新的图库编号")
+                allocated.add(identity)
+                job = record.restored_job(identity, now)
+                try:
+                    path = self.write_gallery_original(job["id"], read_blob(data))
+                except (OSError, ValueError) as exc:
+                    raise ValueError("图库原件写入失败，导入记录已回滚") from exc
+                written.append(path)
+                transaction.execute("INSERT INTO tasks(id,owner,created,state,favorite,data) VALUES(?,?,?,?,?,?)",
+                                    self._task_row(job))
+                self._index_gallery_rows(transaction, [job])
+                mapping.append((record.id, identity))
+        except BaseException:
+            for path in written:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        return tuple(mapping)
+
+    def import_preset_stream(self, source, *, replace=False,
+                             limit=None, default_model="nai4"):
+        """Import a large preset document row by row inside one transaction.
+
+        The source is parsed incrementally; only ids and names needed for
+        collision checks are retained. Any parse or validation failure rolls
+        the whole transaction back, so a partial file never lands.
+        """
+        if limit is None:
+            limit = TRANSFER_DOCUMENT_BYTES
+        default_model = family(str(default_model)) if default_model is not None else None
+        self._forget_cache()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stored_defaults = self._defaults(db)
+            total = self._stored_bytes(db)
+            if replace:
+                db.execute("DELETE FROM preset_rows")
+                total = 0
+            caches = {"presets": {}, "fragments": {}}
+            seen_incoming = set()
+            used_ids = set()
+            preset_ids = set()
+            remapped = {}
+            names = {model: set() for model in MODELS}
+            tails = {}
+            for kind in ("presets", "fragments"):
+                base = 0 if kind == "presets" else FRAGMENT_BASE
+                (tail,) = db.execute(
+                    "SELECT MAX(position) FROM preset_rows WHERE kind=?", (kind,)
+                ).fetchone()
+                tails[kind] = tail if tail is not None else base - 1
+            batches = {"presets": [], "fragments": []}
+            counts = {"presets": 0, "fragments": 0}
+
+            def flush(kind):
+                nonlocal total
+                if batches[kind]:
+                    total += self._insert_rows(db, kind, batches[kind])
+                    batches[kind].clear()
+                    self._guard_bytes(total, limit)
+
+            def on_entry(kind, value):
+                if not isinstance(value, dict):
+                    raise ValueError("预设条目格式无效")
+                if default_model is not None and value.get("model") is None:
+                    value = {**value, "model": default_model}
+                if kind == "presets":
+                    entry = asdict(Preset.parse(value))
+                else:
+                    entry = fragment_record(Fragment.parse(value))
+                original = entry["id"]
+                if original in seen_incoming:
+                    raise ValueError(
+                        "预设 ID 重复" if kind == "presets" else "分类预设 ID 重复"
+                    )
+                seen_incoming.add(original)
+                model = str(entry.get("model", "nai4"))
+                shared = bool(entry.get("shared"))
+                scopes = MODELS if shared else (model,)
+                folded = str(entry.get("name", "")).casefold()
+                if any(folded in names[scope] for scope in scopes):
+                    raise ValueError("同模型内的预设名称不能重复")
+                for scope in scopes:
+                    names[scope].add(folded)
+                identity = original
+                if not replace:
+                    clash = db.execute(
+                        "SELECT 1 FROM preset_rows WHERE kind=? AND id=? "
+                        "UNION ALL SELECT 1 FROM preset_rows WHERE kind=? AND id=? LIMIT 1",
+                        (kind, identity, "fragments" if kind == "presets" else "presets", identity),
+                    ).fetchone()
+                    if clash is not None:
+                        while identity in used_ids or db.execute(
+                            "SELECT 1 FROM preset_rows WHERE kind=? AND id=? LIMIT 1",
+                            (kind, identity),
+                        ).fetchone() is not None:
+                            identity = uuid.uuid4().hex
+                while identity in used_ids:
+                    identity = uuid.uuid4().hex
+                used_ids.add(identity)
+                if kind == "presets":
+                    preset_ids.add(identity)
+                    remapped[original] = identity
+                item = self._free_name(
+                    db, caches[kind], kind, {**entry, "id": identity}
+                )
+                tails[kind] += 1
+                batches[kind].append((item, tails[kind]))
+                counts[kind] += 1
+                if len(batches[kind]) >= 128:
+                    flush(kind)
+
+            incoming_defaults = read_preset_document(
+                source, on_entry, max_bytes=limit
+            )
+            flush("presets")
+            flush("fragments")
+            selected = {}
+            for model in MODELS:
+                identity = str(incoming_defaults.get(model, ""))
+                builtin = f"builtin-quality-{model}"
+                chosen = ""
+                final = remapped.get(identity) if identity else None
+                if final and final in preset_ids:
+                    row = db.execute(
+                        "SELECT model, shared FROM preset_rows "
+                        "WHERE kind='presets' AND id=?",
+                        (final,),
+                    ).fetchone()
+                    if row is not None and (row[0] == model or bool(row[1])):
+                        chosen = final
+                if replace:
+                    if not chosen and identity == builtin:
+                        chosen = builtin
+                    selected[model] = chosen
+                else:
+                    selected[model] = stored_defaults.get(model, "") or chosen
+            self._guard_bytes(total, limit)
+            saved = self._bump(db, selected, total)
+            final_counts = {}
+            for kind in ("presets", "fragments"):
+                final_counts[kind] = db.execute(
+                    "SELECT COUNT(*) FROM preset_rows INDEXED BY preset_names WHERE kind=?",
+                    (kind,),
+                ).fetchone()[0]
+        return {
+            "revision": saved,
+            "presets": final_counts.get("presets", 0),
+            "fragments": final_counts.get("fragments", 0),
+            "added_presets": counts["presets"],
+            "added_fragments": counts["fragments"],
         }
 
     def save_default_preset(self, value: dict):

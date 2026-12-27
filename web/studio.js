@@ -19,6 +19,8 @@ import { createViewerState } from "./viewer-state.mjs";
 import { createPageOwnership } from "./page-state.mjs";
 import { createThumbnailQueue } from "./thumbnail-queue.mjs";
 import { boundedText, textLength } from "./text-model.mjs";
+import { createTransferClient } from "./transfer-client.mjs";
+import { createTransferController } from "./transfer-controller.mjs";
 
 const API = "/api/plugin/kira_plugin_nai_studio";
 // Every lookup in this file is either a plain "#id" or one class selector. Ids
@@ -82,6 +84,10 @@ const words = {
     backupTitle:"创作备份", backupScope:"包含当前管理聊天的素材与方案、预设、设置和去掉密钥的连接清单。导入只追加素材和方案；预设同名跳过，设置和连接需配置版本一致才应用。", backupScopeGallery:"包含当前管理聊天的素材与方案、预设、设置和去掉密钥的连接清单，以及整个图库的原图与索引。图库导入保原归属、只追加、不恢复排队或投递；预设同名跳过，设置和连接需配置版本一致才应用。", backupSettingsNotApplied:"设置与连接没有应用，已导入的数据仍保留。请在设置页核对，不要重复上传整个 ZIP。", galleryCount:"张图库图片", backupImportUncertain:"导入结果未确认。先核对图库、素材和方案；此页已锁住重传，确认后再决定是否重新载入页面。", backupRefreshFailed:"页面刷新失败，已导入的数据仍保留", backupExport:"下载创作备份", backupImport:"增量导入备份", backupChoose:"选择创作备份 ZIP", backupLimit:"压缩包上限", backupWorking:"正在处理备份……", backupDownloaded:"备份已交给浏览器下载", backupImported:"备份已增量导入", backupFileError:"请选择大小在允许范围内的创作备份 ZIP", backupResponseError:"备份响应格式无效，请重新读取",
     galleryQuery:"全库关键词", galleryQueryPlaceholder:"例如 blue eyes, beach", galleryDateFrom:"开始日期", galleryDateTo:"结束日期", galleryBatch:"批次编号", galleryQueryApply:"筛选全库", galleryQueryReset:"清空筛选", galleryQueryHint:"关键词、日期和批次查全库；模型与收藏只筛当前页。日期按服务器本地日期，包括起止日。", galleryQueryLoading:"正在筛选全库……", galleryQueryApplied:"已应用筛选", galleryQueryError:"关键词最多512字/16逗号分隔项，批次最多80字；日期须有效且开始不晚于结束。", galleryResponseError:"图库响应格式无效，请重新读取。",
     pageJump:"跳转到页码", searchHint:"按 / 键聚焦搜索",
+    transferOpen:"传输", transferTitle:"大文件传输", transferHint:"大文件会分块并行传输。关闭页面或重启插件后，进度仍保存在本机；上传若缺少原文件，会提示重新选择。", transferClean:"清除已完成", transferEmpty:"暂无传输记录", transferCount:"{count} 项传输", importFileHint:"选择 JSON 文件会分块上传，网络中断或页面刷新后可在“传输”里继续；粘贴文本仍按原方式导入。",
+    transferKindPresets:"预设", transferKindAsset:"素材", transferKindBackup:"创作备份", transferKindGallery:"图库", transferKindFile:"文件",
+    transferState_uploading:"上传中", transferState_ready:"待提交", transferState_committing:"正在提交", transferState_committed:"已完成", transferState_failed:"失败", transferState_paused:"已暂停", "transferState_needs-source":"需要原文件", transferState_building:"正在打包", transferState_downloading:"下载中", transferState_saving:"正在保存", transferState_downloaded:"已下载，待保存", transferState_done:"已保存", transferStateFailed:"传输失败，可重试", transferStateFailedServer:"提交失败，需重新上传", transferBuilt:"已生成", transferWaiting:"等待上传", transferBuilding:"等待服务器打包",
+    transferPause:"暂停", transferResume:"继续", transferPickSource:"选择原文件", transferRestart:"重新上传", transferRetry:"重试", transferSave:"保存文件", transferRemove:"移除记录", transferDelete:"删除", transferDeleteHint:"删除后本机进度会被清除，服务器上的临时文件会过期清理。", transferRemoveHint:"只移除本机记录，不删除已导入的数据或导出文件。", transferRestartHint:"重新上传会创建新的传输，旧记录保留；提交失败的结果需先核对是否已导入。", transferCommittingLocked:"服务器正在提交，请等待结果，不能删除这个记录。", transferFailed:"传输操作失败", transferSourceError:"选择原文件失败", transferCleaned:"已清除完成的传输记录", transferStarted:"已开始传输，可在顶部“传输”查看进度和断点恢复。", transferExportStarted:"已开始准备导出，可在顶部“传输”查看进度并下载。", transferDownloadDone:"导出文件已保存", transferImportDone:"预设已导入", transferAssetDone:"素材已保存", transferBackupDone:"备份已增量导入", transferPresetFileLarge:"JSON 文件超过 256 MB", transferInvalidFile:"请选择有效的文件",
   },
   en: {
     compareSelected:"Compare selected", compareHint:"Known parameters only, no quality rating. Choosing an image prepares and copies a reroll request; generation is charged only after it is sent to a chat allowed to read that image.", compareImage:"Image", compareContinue:"Continue from this image", compareUnknown:"Not recorded", compareEmpty:"Empty text", compareLoading:"Reading comparison", comparePreparing:"Preparing reroll", comparePrepared:"Prepared and copied, not generated", compareSelectionError:"Select 2–4 different images", compareResponseError:"Invalid comparison response", compareField_prompt:"Prompt", compareField_negative_prompt:"Negative", compareField_model:"Model", compareField_width:"Width", compareField_height:"Height", compareField_seed:"Seed", compareField_sampler:"Sampler", compareField_steps:"Steps", compareField_scale:"CFG",
@@ -130,6 +136,10 @@ const words = {
     backupTitle:"Creation backup", backupScope:"Includes assets and recipes of the current management chat, presets, settings and key-free connection records. Assets and recipes are appended, same-name presets are skipped, and settings and connections require the current configuration revision.", backupScopeGallery:"Includes assets and recipes of the current management chat, presets, settings, key-free connection records, and originals plus index of the whole gallery. Gallery import preserves ownership and only appends; it never resumes generation or delivery. Same-name presets are skipped; settings and connections require the current configuration revision.", backupSettingsNotApplied:"Settings and connections were not applied. Imported data is retained; review settings without re-uploading the entire ZIP.", galleryCount:"gallery images", backupImportUncertain:"Import result is unconfirmed. Review gallery, assets and recipes first. Re-upload is locked on this page; only reload after checking the result.", backupRefreshFailed:"Page refresh failed; imported data is retained", backupExport:"Download creation backup", backupImport:"Append backup", backupChoose:"Choose creation backup ZIP", backupLimit:"Archive limit", backupWorking:"Processing backup…", backupDownloaded:"Backup sent to browser downloads", backupImported:"Backup appended", backupFileError:"Choose a creation backup ZIP within the size limit", backupResponseError:"Invalid backup response. Reload the page.",
     galleryQuery:"Full-gallery keywords", galleryQueryPlaceholder:"e.g. blue eyes, beach", galleryDateFrom:"From date", galleryDateTo:"To date", galleryBatch:"Batch ID", galleryQueryApply:"Filter full gallery", galleryQueryReset:"Clear filters", galleryQueryHint:"Keywords, dates and batch search the full gallery; model and favorites filter this page only. Dates use the server local calendar and include both days.", galleryQueryLoading:"Searching the full gallery…", galleryQueryApplied:"Applied filters", galleryQueryError:"Up to 512 characters/16 comma-separated terms and 80 characters for batch; use valid ordered dates.", galleryResponseError:"Invalid gallery response. Reload the page.",
     pageJump:"Jump to page number", searchHint:"Press / to focus search",
+    transferOpen:"Transfers", transferTitle:"Large file transfers", transferHint:"Large files are sent in parallel chunks. Progress stays on this device after closing the page or restarting the plugin. If an upload lacks its source file, select it again when prompted.", transferClean:"Clear finished", transferEmpty:"No transfers yet", transferCount:"{count} transfers", importFileHint:"Choosing a JSON file uploads it in resumable chunks; after a network drop or page refresh continue from Transfers. Pasted text still uses the original import.",
+    transferKindPresets:"Presets", transferKindAsset:"Asset", transferKindBackup:"Creation backup", transferKindGallery:"Gallery", transferKindFile:"File",
+    transferState_uploading:"Uploading", transferState_ready:"Ready to commit", transferState_committing:"Committing", transferState_committed:"Completed", transferState_failed:"Failed", transferState_paused:"Paused", "transferState_needs-source":"Source file needed", transferState_building:"Building archive", transferState_downloading:"Downloading", transferState_saving:"Saving", transferState_downloaded:"Downloaded, not saved", transferState_done:"Saved", transferStateFailed:"Transfer failed; retry available", transferStateFailedServer:"Commit failed; upload again", transferBuilt:"Built", transferWaiting:"Waiting to upload", transferBuilding:"Waiting for the server to build",
+    transferPause:"Pause", transferResume:"Resume", transferPickSource:"Choose source file", transferRestart:"Upload again", transferRetry:"Retry", transferSave:"Save file", transferRemove:"Remove record", transferDelete:"Delete", transferDeleteHint:"Deleting removes local progress; temporary server files expire later.", transferRemoveHint:"Removes only this local record. Imported data and exported files are kept.", transferRestartHint:"Uploading again creates a new transfer and keeps the old record. Verify whether a failed commit was imported before repeating it.", transferCommittingLocked:"The server is committing. Wait for the result; this record cannot be deleted.", transferFailed:"Transfer action failed", transferSourceError:"Could not select the source file", transferCleaned:"Finished transfer records cleared", transferStarted:"Transfer started. Open Transfers at the top to watch progress and resume.", transferExportStarted:"Export preparation started. Open Transfers at the top to watch progress and download.", transferDownloadDone:"Export file saved", transferImportDone:"Presets imported", transferAssetDone:"Asset saved", transferBackupDone:"Backup appended", transferPresetFileLarge:"JSON file exceeds 256 MB", transferInvalidFile:"Choose a valid file",
   },
 };
 // The library opens on "all" so a fresh visit shows the whole collection; the
@@ -417,9 +427,10 @@ async function request(path, options = {}) {
     signal?.removeEventListener("abort", forwardAbort);
   }
 }
-const assetController = createAssetController({ root:$("#tab-assets"), dialog:$("#asset-dialog"), request, node, t, copy, confirm, setBusy, isBusy:() => busy, api:API, language:() => locale, prepareImage:item => recipeController.fromImage("asset", item.id) });
+const transferClient = createTransferClient({ api:API });
+const assetController = createAssetController({ root:$("#tab-assets"), dialog:$("#asset-dialog"), request, node, t, copy, confirm, setBusy, isBusy:() => busy, api:API, language:() => locale, prepareImage:item => recipeController.fromImage("asset", item.id), transfer:transferClient, onTransferStarted:() => transferController.open() });
 const recipeController = createRecipeController({ root:$("#recipe-view"), dialog:$("#recipe-dialog"), request, node, t, copy, confirm, setBusy, isBusy:() => busy, language:() => locale });
-const backupController = createBackupController({ root:$("#creation-backup"), request, t, setBusy, isBusy:() => busy,
+const backupController = createBackupController({ root:$("#creation-backup"), request, t, setBusy, isBusy:() => busy, transfer:transferClient, onTransferStarted:() => transferController.open(),
   imported:async value => { await Promise.all([assetController.load(), recipeController.load(), ...(value.gallery ? [loadGallery()] : [])]); } });
 const galleryController = createGalleryController({ root:$("#gallery-view"), request, t, isBusy:() => busy, pageSize:GALLERY_PAGE,
   onPage:(images, number) => {
@@ -441,6 +452,25 @@ const taskController = createTaskController({ request, confirm, language:() => l
 });
 const maskController = createMaskController({ request, api:API, prepare:sendSentence,
   isBusy:() => busy || Boolean(galleryRequest) });
+const transferController = createTransferController({
+  root:document, dialog:$("#transfer-dialog"), client:transferClient, t, confirm, toast,
+  onChanged:records => backupController.transferChanged(records),
+  onCompleted:async records => {
+    for (const record of records) {
+      if (record.type !== "upload") continue;
+      if (record.kind === "presets") {
+        query = ""; page = 1; $("#search").value = ""; category = "all";
+        await load();
+        toast(t("transferImportDone"));
+      } else if (record.kind === "asset") {
+        await assetController.load();
+        toast(t("transferAssetDone"));
+      } else if (record.kind === "backup") {
+        await backupController.completeTransfer(record);
+      }
+    }
+  },
+});
 window.addEventListener("pagehide", () => maskController.destroy());
 function openMask(item) {
   try {
@@ -1583,9 +1613,10 @@ $("#batch-all").onclick = () => {
 $("#batch-export").onclick = () => {
   const ids = [...(view === "gallery" ? picked : selected)];
   if (!ids.length) { toast(t("exportEmpty")); return; }
-  download(`${view === "gallery" ? "/gallery" : "/presets"}/export?ids=${ids.map(encodeURIComponent).join(",")}`);
+  const kind = view === "gallery" ? "gallery" : "presets";
+  void beginExport(kind, `nai-studio-${kind}.zip`, { ids });
 };
-$("#gallery-export").onclick = () => download("/gallery/export");
+$("#gallery-export").onclick = () => void beginExport("gallery", "nai-studio-gallery.zip", {});
 $("#gallery-filter-segments").onclick = event => {
   const button = event.target.closest("[data-gallery-mode]");
   if (!button || busy || galleryRequest) return;
@@ -1633,6 +1664,13 @@ $("#batch-delete").onclick = async () => {
 function download(path) {
   const link = node("a", { href:`${API}${path}`, hidden:true });
   document.body.append(link); link.click(); link.remove();
+}
+async function beginExport(kind, filename, options) {
+  transferController.open();
+  try {
+    await transferClient.startExport({ kind, filename, options });
+    toast(t("transferExportStarted"));
+  } catch (exc) { toast(`${t("transferFailed")}: ${exc.message}`); }
 }
 
 $("#gallery-list").onchange = event => {
@@ -2856,8 +2894,9 @@ $("#export-menu").addEventListener("click", event => {
   const option = event.target.closest("[data-export]");
   if (!option) return;
   const ids = exportIds;
-  const query = [option.dataset.export === "bare" ? "bare=1" : "", ids ? `ids=${ids.map(encodeURIComponent).join(",")}` : ""].filter(Boolean).join("&");
-  download(`/presets/export${query ? `?${query}` : ""}`);
+  const options = { bare: option.dataset.export === "bare" };
+  if (ids) options.ids = ids;
+  void beginExport("presets", `nai-studio-presets.${options.bare ? "json" : "zip"}`, options);
   closeExportMenu();
 });
 document.addEventListener("click", event => {
@@ -2875,16 +2914,42 @@ document.addEventListener("keydown", event => {
   event.preventDefault();
   $("#search").focus(); $("#search").select();
 });
-$("#import").onclick = () => { $("#import-error").textContent = ""; $("#import-dialog").showModal(); };
-$("#file-import").onclick = () => $("#import-file").click();
-$("#import-file").onchange = async event => {
-  const file = event.target.files[0]; if (!file) return;
-  if (file.size > 32 * 1024 * 1024) { $("#import-error").textContent = t("fileLarge"); return; }
-  $("#import-text").value = await file.text(); event.target.value = "";
+let importFile = null;
+$("#import").onclick = () => {
+  importFile = null; $("#import-file-name").textContent = "";
+  $("#import-error").textContent = ""; $("#import-dialog").showModal();
 };
+$("#file-import").onclick = () => $("#import-file").click();
+$("#import-file").onchange = event => {
+  const file = event.target.files[0]; event.target.value = "";
+  if (!file) return;
+  if (file.size > 256 * 1024 * 1024) {
+    importFile = null; $("#import-file-name").textContent = "";
+    $("#import-error").textContent = t("transferPresetFileLarge"); return;
+  }
+  importFile = file; $("#import-text").value = ""; $("#import-error").textContent = "";
+  $("#import-file-name").textContent = file.name;
+};
+$("#import-text").addEventListener("input", () => {
+  if (!importFile) return;
+  importFile = null; $("#import-file-name").textContent = "";
+});
 $("#confirm-import").onclick = async () => {
   if (busy) return;
   $("#import-error").textContent = "";
+  if (importFile) {
+    const file = importFile;
+    try {
+      await transferClient.startUpload({
+        kind:"presets", file, filename:file.name,
+        options:{ replace:false, default_model:$("#import-model").value },
+      });
+      importFile = null; $("#import-file-name").textContent = "";
+      $("#import-dialog").close(); transferController.open();
+      toast(t("transferStarted"));
+    } catch (exc) { $("#import-error").textContent = exc.message; }
+    return;
+  }
   try {
     const imported = importDocument(JSON.parse($("#import-text").value), $("#import-model").value);
     setBusy(true);
@@ -3289,6 +3354,7 @@ $("#image-mask").onclick = () => { if (viewer?.reference) openMask(viewer.refere
 if (window.parent !== window) window.parent.postMessage({ channel:"kira-plugin-page", kind:"ready" }, location.origin);
 setTab("overview");
 render(); load();
+void transferController.init();
 
 
 
