@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import ai_upscale, providers
+from . import ai_upscale, providers, upload_transport
 from .domain import MODELS, ImageRequest, bounded, dimensions, family
 from .instructions import PLACEHOLDER
 
@@ -147,6 +147,7 @@ def normalize(config):
         text = access.get(key)
         if not isinstance(text, str) or len(text) > 300:
             raise ValueError("提示词需为不超过 300 字符的文本")
+    upload_transport.validate(result["upload"])
     ai_upscale.options(result["ai_upscale"])
     return result
 

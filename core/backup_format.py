@@ -260,6 +260,7 @@ def settings_snapshot(config: dict) -> dict:
         connection.pop("connections", None)
     # 执行地址、工作流和脚本只属于原部署，不进可移植备份。
     result.pop("ai_upscale", None)
+    result.pop("upload", None)
     return result
 
 

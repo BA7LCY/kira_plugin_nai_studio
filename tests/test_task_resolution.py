@@ -96,6 +96,21 @@ class TaskResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.send_message_chain.assert_not_awaited()
         return caught.exception
 
+    async def test_web_retry_uploads_saved_file_and_sends_link(self):
+        self.plugin.plugin_cfg["upload"].update(enabled=True, delivery="link", url="https://example.com/upload")
+        link = "https://img.example.com/demo.png"
+        self.plugin.uploads.transport = AsyncMock(return_value=link)
+        parent = self.row()
+        await self.resolve([parent])
+        await self.settle()
+        child = self.plugin.repo.job(self.plugin.repo.job(parent["id"])["retried_as"])
+        self.assertEqual(child["state"], "done")
+        self.plugin.client.generate.assert_awaited_once()
+        self.plugin.uploads.transport.assert_awaited_once()
+        self.assertEqual(self.plugin.repo.image_path(child["id"]).read_bytes(),
+                         self.plugin.uploads.transport.await_args.args[2])
+        self.assertEqual(self.ctx.send_message_chain.await_args.args[1].message_list[0].text, link)
+
     async def test_retry_requires_explicit_payment_confirmation(self):
         row = self.row()
         error = await self.assert_rejected([row], confirm=False)

@@ -35,7 +35,7 @@ def test_all_setting_hints_match_readme():
     for section, definition in web_schema.items():
         for field, setting in definition["fields"].items():
             web_hints[(section, field)] = setting["hint"]
-    assert len(hints) == 59
+    assert len(hints) == 81
     assert hints == web_hints
 
 

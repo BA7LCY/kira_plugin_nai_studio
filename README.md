@@ -6,7 +6,7 @@
 
 聊天里说句话就出图 · 网页里管预设和图库
 
-[![version](https://img.shields.io/badge/version-1.0.8-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
+[![version](https://img.shields.io/badge/version-1.1.0-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
 [![Kira](https://img.shields.io/badge/Kira-%E2%89%A53.0.2-3d7fbf)](https://github.com/BA7LCY/kira_plugin_nai_studio)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](https://www.python.org/)
 [![license](https://img.shields.io/badge/license-GPL--3.0-9aa0a6)](https://github.com/BA7LCY/kira_plugin_nai_studio/blob/main/LICENSE)
@@ -249,6 +249,15 @@
 
 </details>
 
+## 自动上传与聊天投递
+
+在「设置 → 自动上传与投递方式」开启。默认关闭，关闭后新任务照常发图。开启后，聊天生成的新图和网页任务页「重新画」生成的新图都会按原文件上传，包括内嵌提示词和参数。预览草稿、输入素材和历史图库不会批量上传。请仅使用信任的服务和 HTTPS，注意公开链接可被转发，删除本地图片不会删除外部副本。
+
+- **始终发送图片**：照常发图，后台上传不等待、不追加链接。上传队列满或上传失败只记录日志，原图仍按本地保留设置处理。
+- **始终发送链接**：插件先单独发送链接，再按真实结果走原有完成回复。上传失败、超时或无法解析链接时不会改发图片，也不会重新生成。明确取回或重发旧图时，检查权限后复用同一服务的已有链接；从未上传的原图会首次上传。结果不明时不盲目重传。切换设置前请等当前任务结束，重载会中断未完成的上传。
+- **自定义 HTTP**：默认 POST 表单，字段名 `file`。原始 POST/PUT 直接发送图片字节，地址支持 `{filename}`。返回 `{"data":{"url":"https://img.example.com/a.png"}}` 时填 `data.url`；也支持纯文本直链。相对路径可配置链接前缀。鉴权内容填写完整值，保存后用圆点代替，保持不动即沿用。
+- **S3 / R2**：填写支持路径式 PUT 的服务端点、区域、桶和专用写入凭据。公开访问域名另填桶对应的访问根地址。默认对象路径为 `nai-studio/年月日/随机文件名`。插件不调整桶权限，不提供图床管理。
+
 ## 配置
 
 打开 `NAI Studio`，点右上角齿轮（「设置」页也行）。每个选项的默认值、范围和示例都在下面。
@@ -260,6 +269,33 @@
 <details>
 <summary>展开：全部设置项（默认值 / 范围 / 示例）</summary>
 <!-- SETTINGS TABLE START -->
+
+### 自动上传与投递方式
+
+| 设置 | 填写说明 |
+| --- | --- |
+| 启用自动上传（`upload.enabled`） | 默认关闭，关闭后新任务恢复发图。开启会把新图原文件及内嵌参数交给外部服务，持有公开链接的人可查看。 |
+| 上传接口（`upload.backend`） | 默认自定义 HTTP，也可选 S3 兼容存储。 |
+| 聊天发送方式（`upload.delivery`） | 默认始终发送图片，不等待上传；仅链接模式上传失败不发原图。 |
+| 上传地址（`upload.url`） | 填写完整 HTTPS 地址，原始文件可用 {filename} 代替文件名。请勿将凭据写入地址。 |
+| 上传格式（`upload.format`） | 默认 POST 表单；原始文件可选 POST 或 PUT。 |
+| 文件字段名（`upload.file_field`） | 表单默认 file，按图床文档填写。 |
+| 鉴权请求头（`upload.auth_header`） | 默认 Authorization；也可填 X-API-Key。 |
+| 鉴权内容（`upload.auth_value`） | 填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。 |
+| 额外请求头（`upload.headers`） | 可选，JSON 字符串键值对，例如 {"Accept":"application/json"}。 |
+| 额外请求参数（`upload.params`） | 可选，表单或原始文件网址参数，例如 {"album":"art"}。请勿填写凭据。 |
+| 返回链接字段（`upload.result_path`） | 默认 data.url，支持嵌套 JSON 和纯文本直链。 |
+| 链接前缀（`upload.link_prefix`） | 返回相对路径时填访问域名，例如 https://img.example.com。 |
+| S3 服务端点（`upload.endpoint`） | 支持路径式寻址的 HTTPS 端点，不含桶名。 |
+| 区域（`upload.region`） | R2 默认 auto，其他服务填写实际区域。 |
+| 存储桶（`upload.bucket`） | 填已有桶名，例如 my-images。 |
+| 访问密钥 ID（`upload.access_key`） | 填写仅允许写入目标目录的访问密钥 ID。 |
+| 访问密钥（`upload.secret_key`） | 填写对应的 Secret Access Key。 |
+| 公开访问域名（`upload.public_url`） | 例如 https://img.example.com，须能访问桶内原图，插件不会更改桶权限。 |
+| 存储路径前缀（`upload.prefix`） | 默认 nai-studio/，其后按日期和随机文件名存储。 |
+| 上传超时（`upload.timeout`） | 默认 60 秒，可填 1–300。超时结果不明时不自动重传。 |
+| 上传并发（`upload.concurrency`） | 默认 2，可填 1–8。与生图槽独立。 |
+| 最大重试次数（`upload.retries`） | 默认 2，可填 0–5。仅连接失败或明确限流时重试。 |
 
 ### 图片接口
 

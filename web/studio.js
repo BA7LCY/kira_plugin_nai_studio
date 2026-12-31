@@ -2745,6 +2745,10 @@ function onSettingInput(event) {
   if (!setting || busy || control.dataset.readonly) return;
   config.config[section][setting] = type === "switch" ? control.checked : type === "list" ? control.value.split("\n").map(item => item.trim()).filter(Boolean)
     : ["float", "integer"].includes(type) ? (control.value === "" ? null : Number(control.value)) : control.value;
+  if (section === "upload" && ["backend", "format"].includes(setting)) {
+    settingOpen.set("upload", true);
+    mountSettings();
+  }
   if (section === "ai_upscale" && setting === "backend") {
     for (const field of control.closest(".ai-upscale-settings").querySelectorAll("[data-upscale-backend]")) {
       setHidden(field, field.dataset.upscaleBackend !== control.value);

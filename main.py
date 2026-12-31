@@ -173,6 +173,7 @@ from .core.transfer_exports import (
     build_presets_export,
 )
 from .core.transfer_store import TransferStore
+from .core.upload_queue import UploadError, UploadQueue, merge_config, policy, public_config
 
 PLUGIN_ID = "kira_plugin_nai_studio"
 # 接单只说明已入队；原句对齐 AIIMG，不放进固定工具定义。
@@ -574,6 +575,10 @@ def named_family(text):
     return None
 
 
+class LinkSendError(UploadError):
+    """上传已成功，仅链接的聊天发送结果未确认。"""
+
+
 class StudioTool(BaseTool):
     def __init__(self, plugin, name, description, properties, required=()):
         self.plugin, self.name, self.description = plugin, name, description
@@ -606,6 +611,8 @@ class StudioTool(BaseTool):
                 # 动作没写回包等于用户什么也看不到；当成 bug 报出来，不编一句话顶上。
                 raise ValueError("回包缺失")
             return result
+        except UploadError as exc:
+            return json.dumps({"状态": "已生成，未确认投递", "说明": str(exc)}, ensure_ascii=False)
         except RequestFieldError as exc:
             return json.dumps(
                 {"状态": "参数不对", **exc.facts, "动作": self.name.removeprefix("nai_")},
@@ -1407,6 +1414,7 @@ class NaiStudio(BasePlugin):
         if root is None:
             raise ValueError("无法定位 NAI Studio 数据目录，请通过 Kira 插件管理器加载")
         self.repo = self.services.repository(root)
+        self.uploads = UploadQueue(root, lambda: self.plugin_cfg.get("upload", {}), logger)
         # Health lives in the repository so a restart keeps breaker cooldowns.
         self.client.bind_health(self.repo)
         self.asset_store = self.services.assets(self.repo.connect)
@@ -1596,6 +1604,8 @@ class NaiStudio(BasePlugin):
                 pass
         self.invocations.close()
         self._tool_scope_memory.clear()
+        if getattr(self, "uploads", None):
+            await self.uploads.close()
         await self._ai_upscaler.close()
         await self._tag_lookup.close()
         manager = getattr(self.ctx, "tool_mgr", None)
@@ -1942,6 +1952,8 @@ class NaiStudio(BasePlugin):
         claims = accepted_extra.get("nai_studio_claims", {})
         if _claim_key and (not isinstance(claims, dict) or claims.get(_claim_key) != "preparing"):
             raise ValueError("本次提交防重记录已失效，没有提交图片")
+        for job in jobs:
+            job.update(policy(self.plugin_cfg.get("upload", {})))
         submission = self.services.submission(self.worker)
         identities = (submission.submit(context, jobs) if _fragment_plan is None
                       else submission.submit(context, jobs, fragment_plan=_fragment_plan))
@@ -3228,6 +3240,8 @@ class NaiStudio(BasePlugin):
             return "取消了"
         if state == "uncertain":
             return "画没画成说不准（结果没确认）"
+        if state == "send_uncertain" and job.get("upload_failed"):
+            return "画好了，但上传未确认，没有发链接"
         if state == "send_uncertain":
             return "画好了但没发出去，说不准（发送没确认）"
         reason = ERROR_LABELS.get(self.error_kind(job.get("error")), "没成")
@@ -3345,9 +3359,11 @@ class NaiStudio(BasePlugin):
             raise ValueError("没有属于当前用户和会话的可取回图片")
         if job["state"] in ACTIVE:
             raise ValueError("任务尚在处理")
-        await self.send_image(
-            event.sid, await asyncio.to_thread(self.repo.image_path(identity).read_bytes)
-        )
+        route = policy(self.plugin_cfg.get("upload", {}))
+        await self._send_result(event.sid, identity, await asyncio.to_thread(self.repo.image_path(identity).read_bytes),
+                                route, event.session.internal_id if route["delivery_mode"] == "link" else None, history=True)
+        if route["delivery_mode"] == "link":
+            return "已发送保存图片的链接，没有重新生成"
         return "已发送保存的图片，没有重新生成"
 
     async def nai_resend(self, event, index=1, task_index=0, query="", image="", **_):
@@ -3397,7 +3413,13 @@ class NaiStudio(BasePlugin):
         if not path.is_file():
             raise ValueError("那张图已经被清理了，重发不了")
         data = await asyncio.to_thread(path.read_bytes)
-        await self.send_image(event.sid, data)
+        route = policy(self.plugin_cfg.get("upload", {}))
+        if route["delivery_mode"] == "link" and not self.repo.job(identity, self.scope(event, owner)):
+            raise ValueError("没有属于当前用户的图片")
+        await self._send_result(event.sid, identity, data, route,
+                                event.session.internal_id if route["delivery_mode"] == "link" else None, history=True)
+        if route["delivery_mode"] == "link":
+            return "已重发图片链接，没有重新生成"
         logger.info(
             "重发 第 %d 张 id=%s 路径=%s 字节=%d 来源=%s",
             index,
@@ -3468,6 +3490,7 @@ class NaiStudio(BasePlugin):
         options = ai_upscale.options(config)
         model = self.option("access", "default_family", "nai4")
         context, target = await self._action_context(event, model)
+        route = policy(self.plugin_cfg.get("upload", {}))
         source_request, source_id = {}, ""
         if where:
             picked, data = await asyncio.to_thread(self.gallery_pick, event, context.caller.owner, where)
@@ -3509,12 +3532,14 @@ class NaiStudio(BasePlugin):
         })
         self.repo.write_image(job["id"], picture)
         try:
-            await self.send_image(context.delivery.sid, picture, expected_session_id=context.delivery.session_id)
+            await self._send_result(context.delivery.sid, job["id"], picture, route, context.delivery.session_id)
+        except UploadError:
+            raise
         except Exception:
             raise ValueError(f"AI 超分图已存到图库 {handle(job['id'])}，聊天发图未确认；不会重新超分") from None
         return (
             f"AI 超分完成：{result.original[0]}×{result.original[1]} → {result.size[0]}×{result.size[1]}，"
-            f"已发送，新图编号 {handle(job['id'])}，原图保留"
+            f"已发送{'链接' if route['delivery_mode'] == 'link' else ''}，新图编号 {handle(job['id'])}，原图保留"
         )
 
     async def nai_upscale(self, event, index=1, image="", local=False, factor=2, **_):
@@ -3525,6 +3550,7 @@ class NaiStudio(BasePlugin):
         state = self.repo.state(owner)
         model = (state.get("last") or {}).get("model") or self.option("access", "default_family", "nai4")
         context, target = await self._action_context(event, model)
+        route = policy(self.plugin_cfg.get("upload", {}))
         source_request = state.get("last") or {}
         where = str(image or "").strip()
         if where:
@@ -3590,7 +3616,7 @@ class NaiStudio(BasePlugin):
         bigger = await asyncio.to_thread(picture_metadata, bigger, request)
         self.repo.write_image(job["id"], bigger)
         await self._action_context(event, model, context)
-        await self.send_image(context.delivery.sid, bigger, expected_session_id=context.delivery.session_id)
+        await self._send_result(context.delivery.sid, job["id"], bigger, route, context.delivery.session_id)
         logger.info(
             "放大 %s 原图=%dx%d 结果=%dx%d 字节=%d id=%s",
             origin,
@@ -3612,6 +3638,8 @@ class NaiStudio(BasePlugin):
         }
         if local:
             facts["本机"] = True
+        if route["delivery_mode"] == "link":
+            facts["投递"] = "只发了链接，未直接发图"
         return facts
 
     async def nai_augment(
@@ -3632,7 +3660,7 @@ class NaiStudio(BasePlugin):
         removal are always available; lineart, sketch, declutter and the local
         pixel snap only after the extra-tools switch is on. Only emotion takes
         ``mood`` (one of the 24 official words) and a prompt; colorize takes a
-        prompt; the rest take neither. Pixel snap never uploads anything. The
+        prompt; the rest take neither. Pixel snap processes the source locally. The
         three pictures of a background removal are stored and sent in the
         official order (masked, generated, blend).
         """
@@ -3674,6 +3702,7 @@ class NaiStudio(BasePlugin):
             "access", "default_family", "nai4"
         )
         context, target = await self._action_context(event, model)
+        route = policy(self.plugin_cfg.get("upload", {}))
         # 图库卡片会拿任务请求补参数；从图库选图时用那张图自己的请求，
         # 免得卡片把上一次生成的提示词、步数、种子算到这张图上。
         source_request = state.get("last") or {}
@@ -3706,7 +3735,7 @@ class NaiStudio(BasePlugin):
         width, height = await asyncio.to_thread(image_size, data)
         await self._action_context(event, model, context)
         if action == AUGMENT_LOCAL_ACTION:
-            # 像素对齐在本地算，不上传也不花 Anlas。
+            # 像素对齐在本地算，不向生成服务传原图，也不花 Anlas。
             from .core.pixel_snap import PixelSnapError, snap
 
             try:
@@ -3723,6 +3752,7 @@ class NaiStudio(BasePlugin):
                 raise
         variants = AUGMENT_VARIANTS.get(action, ())
         saved = []
+        delivery_errors = []
         for position, picture in enumerate(pictures):
             # 每张按自己的实际尺寸记，去背景三张也各记各的。
             made_width, made_height = await asyncio.to_thread(image_size, picture)
@@ -3749,11 +3779,10 @@ class NaiStudio(BasePlugin):
             self.repo.write_image(made["id"], picture)
             # 三张图各自是一条任务、各自发一次；发送前再核一次聊天仍有效。
             await self._action_context(event, model, context)
-            await self.send_image(
-                context.delivery.sid,
-                picture,
-                expected_session_id=context.delivery.session_id,
-            )
+            try:
+                await self._send_result(context.delivery.sid, made["id"], picture, route, context.delivery.session_id)
+            except UploadError as exc:
+                delivery_errors.append(f"第 {position + 1} 张：{exc}")
             saved.append(
                 {
                     "id": made["id"],
@@ -3793,6 +3822,12 @@ class NaiStudio(BasePlugin):
         else:
             # 官方按「这张图的名义尺寸跑 28 步」估价，去背景三张按 3 倍加 5 算。
             facts["费用"] = augment_cost(width, height, action)
+        if route["delivery_mode"] == "link":
+            facts["已确认链接数"] = len(saved) - len(delivery_errors)
+            facts["投递"] = "只投递链接，未直接发图"
+            if delivery_errors:
+                facts["状态"] = "已生成，部分投递未确认" if facts["已确认链接数"] else "已生成，投递未确认"
+                facts["说明"] = delivery_errors
         return facts
 
     def augment_actions(self):
@@ -3832,6 +3867,7 @@ class NaiStudio(BasePlugin):
             or self.option("access", "default_family", "nai4")
         )
         context, target = await self._action_context(event, requested)
+        route = policy(self.plugin_cfg.get("upload", {}))
         text = str(prompt or "").strip()
         if len(text) > 4000:
             raise ValueError("扩图描述最多 4000 字符")
@@ -3941,11 +3977,7 @@ class NaiStudio(BasePlugin):
         )
         self.repo.write_image(job["id"], picture)
         await self._action_context(event, wire_model, context)
-        await self.send_image(
-            context.delivery.sid,
-            picture,
-            expected_session_id=context.delivery.session_id,
-        )
+        await self._send_result(context.delivery.sid, job["id"], picture, route, context.delivery.session_id)
         logger.info(
             "扩图 provider=%s 画布=%sx%s 原图=%sx%s 种子=%d 字节=%d id=%s",
             self.connection_label(provider),
@@ -3970,6 +4002,8 @@ class NaiStudio(BasePlugin):
         }
         if notes:
             facts["备注"] = "；".join(notes)
+        if route["delivery_mode"] == "link":
+            facts["投递"] = "只发了链接，未直接发图"
         return facts
 
     async def nai_inpaint(
@@ -3991,6 +4025,7 @@ class NaiStudio(BasePlugin):
         """只重画标记或显式蒙版选中的区域，保存快照并保持其余地方不动。"""
         requested = model or self.option("access", "default_family", "nai4")
         context, target = await self._action_context(event, requested)
+        route = policy(self.plugin_cfg.get("upload", {}))
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
             raise ValueError("画面描述需为 1-4000 字符")
         if image_index is not None and (
@@ -4273,7 +4308,7 @@ class NaiStudio(BasePlugin):
         )
         self.repo.write_image(job["id"], data)
         await self._action_context(event, wire_model, context)
-        await self.send_image(context.delivery.sid, data, expected_session_id=context.delivery.session_id)
+        await self._send_result(context.delivery.sid, job["id"], data, route, context.delivery.session_id)
         logger.info(
             "局部重画 provider=%s 画布=%sx%s 成品=%sx%s 原图=%sx%s 标记=%s seed=%d 字节=%d id=%s",
             self.connection_label(provider),
@@ -4300,6 +4335,8 @@ class NaiStudio(BasePlugin):
         }
         if notes:
             facts["备注"] = "；".join(notes)
+        if route["delivery_mode"] == "link":
+            facts["投递"] = "只发了链接，未直接发图"
         return facts
 
     def reuse_inpaint(self, event, task):
@@ -5141,6 +5178,36 @@ class NaiStudio(BasePlugin):
             raise ValueError("原聊天已失效，图片没有发送；请勿重新生成")
         return session
 
+    async def _send_result(self, sid, identity, data, route, expected=None, *, history=False):
+        """新图后台上传；只有明确选择链接投递才等待 URL。"""
+        target = route.get("upload_target")
+        if route.get("delivery_mode") != "link":
+            try:
+                if expected is None:
+                    await self.send_image(sid, data)
+                else:
+                    await self.send_image(sid, data, expected_session_id=expected)
+            finally:
+                if target and not history:
+                    try:
+                        self.uploads.schedule(identity, target, lambda: data, size=len(data))
+                    except UploadError as exc:
+                        logger.warning("后台上传未排队：%s", exc)
+            return
+        await self._delivery_session(sid, expected)
+        try:
+            pending = self.uploads.schedule(identity, target, lambda: self.repo.image_path(identity).read_bytes())
+            link = await asyncio.shield(pending)
+        except UploadError as exc:
+            raise UploadError(f"原图已生成，链接未投递：{exc}；不要重新生成") from None
+        recipient = await self._delivery_session(sid, expected)
+        try:
+            result = await asyncio.wait_for(self.ctx.send_message_chain(recipient, MessageChain([Text(link)])), 120)
+        except Exception:
+            raise LinkSendError("链接已生成，但发送未确认，不要重新生成或补发原图") from None
+        if result is None or not result.ok:
+            raise LinkSendError("链接已生成，但发送未确认，不要重新生成或补发原图")
+
     async def send_image(self, sid, data, *, expected_session_id=None):
         # A relay may answer with JPEG or WEBP; label the bytes we actually have
         # so adapters that trust the MIME do not write a misnamed file.
@@ -5271,6 +5338,8 @@ class NaiStudio(BasePlugin):
                 async with self.presets_lock:
                     if self.repo.has_entry(job["preview"], "presets"):
                         await self.save_preview(job["preview"], picture)
+        if job.get("delivery_mode") == "link" and self.worker and self.worker.tasks.get(job["id"]) is asyncio.current_task():
+            return partial(self.deliver, job, expected_session_id=expected_session_id)
         await self.deliver(job, expected_session_id=expected_session_id)
 
     async def deliver(self, job, *, data=None, expected_session_id=None):
@@ -5285,13 +5354,19 @@ class NaiStudio(BasePlugin):
             data = await asyncio.to_thread(self.repo.image_path(job["id"]).read_bytes)
         if expected_session_id is None:
             expected_session_id = (job.get("target") or {}).get("internal_id")
-        self.repo.transition(job, "sending")
+        route = policy(self.plugin_cfg.get("upload", {})) if job.get("manual_delivery") else {}
+        self.repo.transition(job, "sending", **route)
         sent = time.monotonic()
-        await self.send_image(job["sid"], data, expected_session_id=expected_session_id)
+        try:
+            await self._send_result(job["sid"], job["id"], data, job, expected_session_id,
+                                    history=bool(job.get("manual_delivery")))
+        except UploadError as exc:
+            self.repo.transition(job, None, upload_failed=not isinstance(exc, LinkSendError), error=str(exc))
+            raise
         self.mark_ack_delivered(job["batch"])
-        self.repo.transition(job, "done")
+        self.repo.transition(job, "done", upload_failed=False)
         logger.info(
-            "图片已发送 job=%s 用时=%.1fs", job["id"], time.monotonic() - sent
+            "结果已发送 job=%s 用时=%.1fs", job["id"], time.monotonic() - sent
         )
 
     async def completed(self, job):
@@ -5416,6 +5491,9 @@ class NaiStudio(BasePlugin):
         failed = sum(
             item.get("state") == "failed" and item.get("generated") is not True for item in group
         )
+        if any(item.get("delivery_mode") == "link" for item in group):
+            return (f"仅链接投递，已确认发送 {sent} 条链接，未直接发图。"
+                    "只报告已确认结果，不自行补图、补链接或重新生成。")
         if sent == len(group):
             text = "结果已经由插件直接发到这个会话里了，就在这条消息旁边。"
         elif sent:
@@ -5464,8 +5542,12 @@ class NaiStudio(BasePlugin):
                         notes.append(f"从 {before} 换到 {after}")
                 facts.append(
                     f"第 {index} 张画好了"
+                    + ("，链接已送达" if item.get("delivery_mode") == "link" else "")
                     + (f"（{'、'.join(notes)}）" if notes else "")
                 )
+            elif item.get("upload_failed"):
+                unconfirmed = True
+                facts.append(f"第 {index} 张已生成，但上传未成功确认，未发送链接或原图")
             elif item.get("state") == "send_uncertain":
                 unconfirmed = True
                 facts.append(f"第 {index} 张发送结果未确认（{NaiStudio.failure_word(item)}）")
@@ -5629,6 +5711,7 @@ class NaiStudio(BasePlugin):
                 )
             )
             merged["connection"] = connection
+            merged["upload"] = with_defaults(current)["upload"]
             merged.pop("ai_upscale", None)
             config = normalize(merged)
             config["ai_upscale"] = with_defaults(current)["ai_upscale"]
@@ -5786,10 +5869,10 @@ class NaiStudio(BasePlugin):
         )
         return {
             "revision": revision(config),
-            "config": canonical(with_defaults(config)),
+            "config": public_config(canonical(with_defaults(config))),
             "schema": schema(),
             "version": self.manifest_version(),
-            "active_tasks": len(self.worker.tasks) + int(self._ai_upscaler.busy),
+            "active_tasks": len(self.worker.tasks) + int(self._ai_upscaler.busy) + len(self.uploads.pending),
         }
 
     def manifest_version(self):
@@ -5809,17 +5892,17 @@ class NaiStudio(BasePlugin):
             current = manager.get_plugin_config(PLUGIN_ID)
             if payload.revision != revision(current):
                 raise HTTPException(409, "其他窗口已更新配置，请重新加载")
-            if (self.worker.tasks or self._ai_upscaler.busy) and not payload.allow_reload:
+            if (self.worker.tasks or self._ai_upscaler.busy or self.uploads.pending) and not payload.allow_reload:
                 raise HTTPException(409, "仍有绘图任务运行，需确认后才能重载配置")
             try:
-                config = normalize(payload.config)
+                config = normalize(merge_config(payload.config, current))
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             updated = await manager.update_plugin_config(PLUGIN_ID, config)
             self.adopt_config(updated)
             self.forget_changed_health(current, config)
             return {
-                "config": canonical(with_defaults(updated)),
+                "config": public_config(canonical(with_defaults(updated))),
                 "revision": revision(updated),
                 "schema": schema(),
                 "active_tasks": 0,
@@ -5831,7 +5914,9 @@ class NaiStudio(BasePlugin):
         leaves a window (and any manager that only persists) where requests
         still use the connection snapshot taken at startup.
         """
-        self.plugin_cfg = config
+        self.plugin_cfg = with_defaults(config)
+        if getattr(self, "uploads", None) and not self.uploads.pending:
+            self.uploads.slots = asyncio.Semaphore(self.plugin_cfg["upload"]["concurrency"])
         connection = config.get("connection") or {}
         self.client.config = connection
         # The worker holds its own reference to the queue section. Without this
@@ -6067,6 +6152,7 @@ class NaiStudio(BasePlugin):
             request=asdict(request), count=1, batch=uuid.uuid4().hex, parent=job["id"],
             attempts=0, seed=seed, seed_frozen=True,
             notes=["人工确认后重新排队，可能再次计费；沿用原请求与种子"],
+            **policy(self.plugin_cfg.get("upload", {})),
             **self.worker.retry_options(),
         )
         return payload

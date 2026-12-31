@@ -91,7 +91,7 @@ class RetiredModelTests(unittest.TestCase):
                 self.assertEqual(
                     sections["access"]["fields"]["default_family"]["options"], ["nai4", "nai5"]
                 )
-                self.assertEqual(sum(len(value["fields"]) for value in sections.values()), 59)
+                self.assertEqual(sum(len(value["fields"]) for value in sections.values()), 81)
 
     def test_historical_png_metadata_keeps_original_model_and_values(self):
         stream = io.BytesIO()

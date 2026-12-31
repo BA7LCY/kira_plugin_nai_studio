@@ -728,13 +728,16 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         return run
 
     async def test_ai_upscale_catalog_gate_and_explicit_single_attachment(self):
-        batch = self.images_event(PNG, text="请给这张图做 AI 超分 2 倍")
+        batch = self.images_event(PNG, text="请用 NAI 给这张图做 AI 超分 2 倍")
         self.assertNotIn("ai_upscale", self.plugin.tools(batch)[0].parts)
         run = self.stub_ai_upscale()
-        plain = event(text="介绍 AI 超分")
+        unnamed = event(text="给这张图做 AI 超分 2 倍")
+        rejected = await self.plugin.tools(unnamed)[0].execute(unnamed, action="ai_upscale", factor=2)
+        self.assertIn("没有点名", json.loads(rejected)["说明"])
+        plain = event(text="介绍 NAI 的 AI 超分")
         plain_tool = self.plugin.tools(plain)[0]
         self.assertIn("ai_upscale", plain_tool.parts)
-        plain_reply = await plain_tool.execute(plain, action="ai_upscale", factor=2)
+        plain_reply = json.loads(await plain_tool.execute(plain, action="ai_upscale", factor=2))
         self.assertEqual(plain_reply["状态"], "参数不对")
         self.assertIn("明确说", plain_reply["说明"])
         self.assertEqual(self.plugin.repo.jobs(), [])
@@ -3608,6 +3611,20 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http.put(path, json=latest)).status_code, 422)
         self.assertEqual(self.manager.plugin_instances[PLUGIN_ID].plugin_cfg["nai4"]["steps"], 22)
 
+    async def test_upload_credentials_masked_and_preserved(self):
+        path = f"/api/plugin/{PLUGIN_ID}/config"
+        self.http.cookies.set("kira_token", self.token)
+        data = (await self.http.get(path)).json()
+        data["config"]["upload"].update(enabled=True, url="https://offline.example.com/upload",
+                                        auth_value="offline-demo-value", delivery="link")
+        for _ in range(2):
+            response = await self.http.put(path, json={"revision": data["revision"], "config": data["config"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertNotIn("offline-demo-value", response.text)
+            data = (await self.http.get(path)).json()
+            self.assertEqual(data["config"]["upload"]["auth_value"], "••••••••")
+            self.assertEqual(self.manager.get_plugin_config(PLUGIN_ID)["upload"]["auth_value"], "offline-demo-value")
+
     async def test_fresh_install_gets_webui_defaults_from_the_shared_schema(self):
         native = self.manager.get_plugin_schema(PLUGIN_ID)
         keys = [field.key for field in native]
@@ -3626,7 +3643,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data["config"]["access"]["auto_fragments"])
         self.assertIs(data["config"]["access"]["tag_lookup"], True)
         self.assertEqual(
-            sum(len(group["fields"]) for group in data["schema"].values()), 59
+            sum(len(group["fields"]) for group in data["schema"].values()), 81
         )
         # The workbench prints this in its rail footer, so it must match the
         # manifest the plugin was loaded from.

@@ -200,7 +200,8 @@ class Worker:
 
     def submit(self, payloads, *, fragment_plan: PreparedFragments | None = None):
         self.start()
-        active = self.repo.active_jobs()
+        active = [job for job in self.repo.active_jobs()
+                  if not (job['state'] == 'sending' and job.get('delivery_mode') == 'link')]
         if not payloads:
             raise ValueError("没有选中要提交的任务")
         owner = payloads[0]["owner"]
@@ -346,7 +347,10 @@ class Worker:
                             retry_ready_at=0,
                         )
                         record_after_accept(logger, logging.INFO, "任务 %s 拿到出图名额，开始请求接口", job["id"])
-                        await self.execute(job)
+                        after_generation = await self.execute(job)
+                    # 只在释放生图槽后等待链接投递，仍由原任务负责取消、终态和通知。
+                    if after_generation is not None and callable(after_generation):
+                        await after_generation()
                     return
                 except Exception as exc:
                     from .client import RemoteError
@@ -382,7 +386,7 @@ class Worker:
                         for field in ("provider", "fallback_from", "request_id"):
                             if getattr(exc, field):
                                 updates[field] = getattr(exc, field)
-                    if job.get("failure_strategy") == "stop":
+                    if job.get("failure_strategy") == "stop" and not job.get("upload_failed"):
                         updates["stop_batch"] = True
                     self.repo.transition(job, target, **updates)
                     if updates.get("stop_batch"):
