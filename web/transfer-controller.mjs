@@ -150,6 +150,8 @@ export function createTransferController({ root, dialog, client, t, onCompleted 
     list.replaceChildren(...records.map(renderCard));
     const empty = get("transfer-empty");
     if (empty) empty.hidden = records.length > 0;
+    const opener = get("transfer-open");
+    if (opener) opener.hidden = records.every(({ state }) => state === "done" || state === "committed");
     const active = records.filter(record => ACTIVE.has(record.state)).length;
     if (badge) {
       badge.hidden = active === 0;

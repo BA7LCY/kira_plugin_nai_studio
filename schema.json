@@ -5,164 +5,6 @@
     "hint": "这里和插件页的「插件配置」读写同一份设置；任意一边保存后，另一边重新打开即可看到。",
     "level": "info"
   },
-  "upload": {
-    "type": "section",
-    "name": "自动上传与投递方式",
-    "collapsed": true,
-    "fields": {
-      "enabled": {
-        "type": "switch",
-        "name": "启用自动上传",
-        "default": false,
-        "hint": "默认关闭，关闭后新任务恢复发图。开启会把新图原文件及内嵌参数交给外部服务，持有公开链接的人可查看。"
-      },
-      "backend": {
-        "type": "string",
-        "name": "上传接口",
-        "default": "http",
-        "hint": "默认自定义 HTTP，也可选 S3 兼容存储。",
-        "options": [
-          "http",
-          "s3"
-        ]
-      },
-      "delivery": {
-        "type": "string",
-        "name": "聊天发送方式",
-        "default": "image",
-        "hint": "默认始终发送图片，不等待上传；仅链接模式上传失败不发原图。",
-        "options": [
-          "image",
-          "link"
-        ]
-      },
-      "url": {
-        "type": "string",
-        "name": "上传地址",
-        "default": "",
-        "hint": "填写完整 HTTPS 地址，原始文件可用 {filename} 代替文件名。请勿将凭据写入地址。"
-      },
-      "format": {
-        "type": "string",
-        "name": "上传格式",
-        "default": "multipart",
-        "hint": "默认 POST 表单；原始文件可选 POST 或 PUT。",
-        "options": [
-          "multipart",
-          "post",
-          "put"
-        ]
-      },
-      "file_field": {
-        "type": "string",
-        "name": "文件字段名",
-        "default": "file",
-        "hint": "表单默认 file，按图床文档填写。"
-      },
-      "auth_header": {
-        "type": "string",
-        "name": "鉴权请求头",
-        "default": "Authorization",
-        "hint": "默认 Authorization；也可填 X-API-Key。"
-      },
-      "auth_value": {
-        "type": "sensitive",
-        "name": "鉴权内容",
-        "default": "",
-        "hint": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。"
-      },
-      "headers": {
-        "type": "sensitive",
-        "name": "额外请求头",
-        "default": "",
-        "hint": "可选，JSON 字符串键值对，例如 {\"Accept\":\"application/json\"}。"
-      },
-      "params": {
-        "type": "sensitive",
-        "name": "额外请求参数",
-        "default": "",
-        "hint": "可选，表单或原始文件网址参数，例如 {\"album\":\"art\"}。请勿填写凭据。"
-      },
-      "result_path": {
-        "type": "string",
-        "name": "返回链接字段",
-        "default": "data.url",
-        "hint": "默认 data.url，支持嵌套 JSON 和纯文本直链。"
-      },
-      "link_prefix": {
-        "type": "string",
-        "name": "链接前缀",
-        "default": "",
-        "hint": "返回相对路径时填访问域名，例如 https://img.example.com。"
-      },
-      "endpoint": {
-        "type": "string",
-        "name": "S3 服务端点",
-        "default": "",
-        "hint": "支持路径式寻址的 HTTPS 端点，不含桶名。"
-      },
-      "region": {
-        "type": "string",
-        "name": "区域",
-        "default": "auto",
-        "hint": "R2 默认 auto，其他服务填写实际区域。"
-      },
-      "bucket": {
-        "type": "string",
-        "name": "存储桶",
-        "default": "",
-        "hint": "填已有桶名，例如 my-images。"
-      },
-      "access_key": {
-        "type": "sensitive",
-        "name": "访问密钥 ID",
-        "default": "",
-        "hint": "填写仅允许写入目标目录的访问密钥 ID。"
-      },
-      "secret_key": {
-        "type": "sensitive",
-        "name": "访问密钥",
-        "default": "",
-        "hint": "填写对应的 Secret Access Key。"
-      },
-      "public_url": {
-        "type": "string",
-        "name": "公开访问域名",
-        "default": "",
-        "hint": "例如 https://img.example.com，须能访问桶内原图，插件不会更改桶权限。"
-      },
-      "prefix": {
-        "type": "string",
-        "name": "存储路径前缀",
-        "default": "nai-studio/",
-        "hint": "默认 nai-studio/，其后按日期和随机文件名存储。"
-      },
-      "timeout": {
-        "type": "integer",
-        "name": "上传超时",
-        "default": 60,
-        "hint": "默认 60 秒，可填 1–300。超时结果不明时不自动重传。",
-        "minimum": 1,
-        "maximum": 300
-      },
-      "concurrency": {
-        "type": "integer",
-        "name": "上传并发",
-        "default": 2,
-        "hint": "默认 2，可填 1–8。与生图槽独立。",
-        "minimum": 1,
-        "maximum": 8
-      },
-      "retries": {
-        "type": "integer",
-        "name": "最大重试次数",
-        "default": 2,
-        "hint": "默认 2，可填 0–5。仅连接失败或明确限流时重试。",
-        "minimum": 0,
-        "maximum": 5
-      }
-    }
-  },
   "connection": {
     "type": "section",
     "name": "图片接口",
@@ -665,6 +507,164 @@
         "hint": "默认 0，表示不过期。可填 0-36500 的整数；生成超过 N 天的图片自动清理，收藏图片不会被自动清理。与数量上限同时设置时，先删过期的，再删超出数量的。",
         "minimum": 0,
         "maximum": 36500
+      }
+    }
+  },
+  "upload": {
+    "type": "section",
+    "name": "自动上传与投递方式",
+    "collapsed": true,
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "启用自动上传",
+        "default": false,
+        "hint": "默认关闭，关闭后新任务恢复发图。开启会把新图原文件及内嵌参数交给外部服务，持有公开链接的人可查看。"
+      },
+      "backend": {
+        "type": "string",
+        "name": "上传接口",
+        "default": "http",
+        "hint": "默认自定义 HTTP，也可选 S3 兼容存储。",
+        "options": [
+          "http",
+          "s3"
+        ]
+      },
+      "delivery": {
+        "type": "string",
+        "name": "聊天发送方式",
+        "default": "image",
+        "hint": "默认始终发送图片，不等待上传；仅链接模式上传失败不发原图。",
+        "options": [
+          "image",
+          "link"
+        ]
+      },
+      "url": {
+        "type": "string",
+        "name": "上传地址",
+        "default": "",
+        "hint": "填写完整 HTTPS 地址，原始文件可用 {filename} 代替文件名。请勿将凭据写入地址。"
+      },
+      "format": {
+        "type": "string",
+        "name": "上传格式",
+        "default": "multipart",
+        "hint": "默认 POST 表单；原始文件可选 POST 或 PUT。",
+        "options": [
+          "multipart",
+          "post",
+          "put"
+        ]
+      },
+      "file_field": {
+        "type": "string",
+        "name": "文件字段名",
+        "default": "file",
+        "hint": "表单默认 file，按图床文档填写。"
+      },
+      "auth_header": {
+        "type": "string",
+        "name": "鉴权请求头",
+        "default": "Authorization",
+        "hint": "默认 Authorization；也可填 X-API-Key。"
+      },
+      "auth_value": {
+        "type": "sensitive",
+        "name": "鉴权内容",
+        "default": "",
+        "hint": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。"
+      },
+      "headers": {
+        "type": "sensitive",
+        "name": "额外请求头",
+        "default": "",
+        "hint": "可选，JSON 字符串键值对，例如 {\"Accept\":\"application/json\"}。"
+      },
+      "params": {
+        "type": "sensitive",
+        "name": "额外请求参数",
+        "default": "",
+        "hint": "可选，表单或原始文件网址参数，例如 {\"album\":\"art\"}。请勿填写凭据。"
+      },
+      "result_path": {
+        "type": "string",
+        "name": "返回链接字段",
+        "default": "data.url",
+        "hint": "默认 data.url，支持嵌套 JSON 和纯文本直链。"
+      },
+      "link_prefix": {
+        "type": "string",
+        "name": "链接前缀",
+        "default": "",
+        "hint": "返回相对路径时填访问域名，例如 https://img.example.com。"
+      },
+      "endpoint": {
+        "type": "string",
+        "name": "S3 服务端点",
+        "default": "",
+        "hint": "支持路径式寻址的 HTTPS 端点，不含桶名。"
+      },
+      "region": {
+        "type": "string",
+        "name": "区域",
+        "default": "auto",
+        "hint": "R2 默认 auto，其他服务填写实际区域。"
+      },
+      "bucket": {
+        "type": "string",
+        "name": "存储桶",
+        "default": "",
+        "hint": "填已有桶名，例如 my-images。"
+      },
+      "access_key": {
+        "type": "sensitive",
+        "name": "访问密钥 ID",
+        "default": "",
+        "hint": "填写仅允许写入目标目录的访问密钥 ID。"
+      },
+      "secret_key": {
+        "type": "sensitive",
+        "name": "访问密钥",
+        "default": "",
+        "hint": "填写对应的 Secret Access Key。"
+      },
+      "public_url": {
+        "type": "string",
+        "name": "公开访问域名",
+        "default": "",
+        "hint": "例如 https://img.example.com，须能访问桶内原图，插件不会更改桶权限。"
+      },
+      "prefix": {
+        "type": "string",
+        "name": "存储路径前缀",
+        "default": "nai-studio/",
+        "hint": "默认 nai-studio/，其后按日期和随机文件名存储。"
+      },
+      "timeout": {
+        "type": "integer",
+        "name": "上传超时",
+        "default": 60,
+        "hint": "默认 60 秒，可填 1–300。超时结果不明时不自动重传。",
+        "minimum": 1,
+        "maximum": 300
+      },
+      "concurrency": {
+        "type": "integer",
+        "name": "上传并发",
+        "default": 2,
+        "hint": "默认 2，可填 1–8。与生图槽独立。",
+        "minimum": 1,
+        "maximum": 8
+      },
+      "retries": {
+        "type": "integer",
+        "name": "最大重试次数",
+        "default": 2,
+        "hint": "默认 2，可填 0–5。仅连接失败或明确限流时重试。",
+        "minimum": 0,
+        "maximum": 5
       }
     }
   }
