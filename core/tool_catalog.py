@@ -120,7 +120,7 @@ def tool_specs(
         },
     }
     image = {
-        "prompt": {"type": "string", "description": prompt_description(models)},
+        "prompt": {"type": "string", "maxLength": 12000, "description": prompt_description(models)},
         "model": model,
         "count": {"type": "integer", "minimum": 1, "maximum": batch, "default": 1},
         "preset": text,
@@ -235,10 +235,22 @@ def tool_specs(
         },
         "scale": {
             "type": "number",
-            "description": "提示词影响强度，常用 4–7；不填就用设置里的默认值。",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "提示词影响强度，范围 1–20，常用 4–7；不填就用设置里的默认值。",
         },
-        "strength": {"type": "number"},
-        "noise": {"type": "number"},
+        "strength": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "图生图强度，范围 0–1；没有底图时不要填写。",
+        },
+        "noise": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "图生图噪声，范围 0–1；没有底图时不要填写。",
+        },
         "sampler": {
             "type": "string",
             "enum": list(dict.fromkeys(SAMPLERS_BY_MODEL["nai4"] + SAMPLERS_BY_MODEL["nai5"])),
@@ -308,7 +320,10 @@ def tool_specs(
             "description": "画质档：none 不加质量词、standard 标准、light 节约（只有 V5 有这一档）；"
             "也可以直接写自定义质量词，例如 masterpiece, best quality。不填就沿用预设自己的画质设置。",
         },
-        "raw": {"type": "boolean"},
+        "raw": {
+            "type": "boolean",
+            "description": "是否使用原始模式；只有用户明确要求时填 true。",
+        },
     }
     if enhance:
         image["enhance"] = {
@@ -324,7 +339,7 @@ def tool_specs(
             "nai_presets",
             {
                 "model": model,
-                "query": text,
+                "query": {"type": "string", "maxLength": 120},
                 "offset": {"type": "integer", "minimum": 0, "maximum": 20000},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20},
             },
@@ -381,6 +396,11 @@ def tool_specs(
                     "maximum": 10,
                     "description": "任务列表里的第几条，从 1 开始；用户说「取消第二个」时用它。",
                 },
+                "all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "仅用户明确要求取消全部当前活动任务时为 true；默认 false，不能猜目标。",
+                },
             },
             (),
         ),
@@ -432,6 +452,12 @@ def tool_specs(
         (
             "nai_inspect",
             {
+                "fields": {
+                    "type": "array", "minItems": 1, "maxItems": 11,
+                    "items": {"type": "string", "enum": ["prompt", "negative", "seed", "steps", "width",
+                              "height", "model", "sampler", "noise_schedule", "scale", "smea"]},
+                    "description": "仅返回指定的原图字段；不填返回完整信息，缺失不猜。",
+                },
                 "image_index": {
                     "type": "integer",
                     "minimum": 1,
@@ -501,7 +527,7 @@ def tool_specs(
                 ("nai_reroll", {
                     "image": {"type": "string", "description": "指定历史图时填 nai_find 返回的 nai- 编号；与recipe只填一种。"},
                     "recipe": image["recipe"],
-                    "count": {"type": "integer", "minimum": 1, "maximum": 8,
+                    "count": {"type": "integer", "minimum": 1, "maximum": min(batch, 8),
                               "description": "明确重画张数，默认1；超过当前批量上限拒绝，不自动少画。"},
                     "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295,
                              "description": "默认0只换随机种子；非零时逐张递增，不改变来源最终提示词。"},
@@ -620,7 +646,7 @@ def tool_specs(
                         "prompt": {
                             "type": "string",
                             "maxLength": 4000,
-                            "description": "扩出来的部分画什么；不填沿用原图提示词。原图本身不会被重画。",
+                            "description": "扩出来的部分画什么，最多 4000 字；不填沿用原图提示词。原图本身不会被重画。",
                         },
                         "model": model,
                         "steps": {
@@ -699,9 +725,9 @@ def tool_specs(
             )
     if enabled and ai_upscale:
         definitions.append(("nai_ai_upscale", {
-            "image": {"type": "string", "maxLength": 80},
-            "image_index": {"type": "integer", "minimum": 1, "maximum": 16},
-            "factor": {"type": "integer", "enum": [2, 4], "default": 2},
+            "image": {"type": "string", "maxLength": 80, "description": "当前消息明确写出的 nai- 图库编号；与 image_index 只选一种。"},
+            "image_index": {"type": "integer", "minimum": 1, "maximum": 16, "description": "当前附图序号；多图时明确选择一张。"},
+            "factor": {"type": "integer", "enum": [2, 4], "default": 2, "description": "AI 超分倍数，只能 2 或 4。"},
         }, ()))
     if enabled and tag_lookup:
         definitions.append(("nai_tags", {

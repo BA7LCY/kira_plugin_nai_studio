@@ -423,7 +423,7 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         tool = request.tool_set.get("nai")
         fields = tool.get_schema()["parameters"]["properties"]
         self.assertEqual(fields["action"]["enum"], ["prepare", *sorted(tool.parts)])
-        self.assertEqual(set(fields), {"action", "operation", "features", "effect_name", "params"})
+        self.assertEqual(set(fields), {"action", "params"})
         result = json.loads(await tool.execute(event, action="tags", tag="orange_cat"))
         self.assertEqual(result["状态"], "找到了")
         self.assertEqual(result["标签"][0]["标签"], "orange_cat")
@@ -453,7 +453,7 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         tool = self.plugin.tools(event)[0]
         fields = tool.get_schema()["parameters"]["properties"]
         self.assertNotIn("tag", fields)
-        self.assertIn("tags", fields["operation"]["enum"])
+        self.assertIn("tags", fields["action"]["enum"])
         reply = json.loads(await tool.execute(event, action="prepare", operation="tags"))
         self.assertEqual([item["字段"] for item in reply["字段"]], ["tag", "match"])
         self.assertTrue(reply["字段"][0]["必填"])
@@ -467,7 +467,7 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(json.dumps(tool.get_schema(), sort_keys=True), schema_before)
         self.assertNotIn(
-            "tags", self.plugin.tools(event)[0].get_schema()["parameters"]["properties"]["operation"]["enum"]
+            "tags", self.plugin.tools(event)[0].get_schema()["parameters"]["properties"]["action"]["enum"]
         )
         self.assertIn("未提供", await tool.execute(event, action="prepare", operation="tags"))
         self.assertEqual(json.loads(await self.plugin.nai_tags(event, "orange_cat"))["状态"], "查标签已关闭")
@@ -477,7 +477,7 @@ class TagToolTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.plugin_cfg["access"]["mode"] = "allowlist"
         event = fixtures.event(user="bob", text="用 NAI 查标签 orange_cat")
         tool = self.plugin.tools(event)[0]
-        self.assertNotIn("tags", tool.get_schema()["parameters"]["properties"]["operation"]["enum"])
+        self.assertNotIn("tags", tool.get_schema()["parameters"]["properties"]["action"]["enum"])
         with self.assertRaisesRegex(ValueError, "白名单"):
             await self.plugin.nai_tags(event, "orange_cat")
         self.fetch.assert_not_awaited()

@@ -6,7 +6,7 @@
 
 聊天里说句话就出图 · 网页里管预设和图库
 
-[![version](https://img.shields.io/badge/version-1.0.7-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
+[![version](https://img.shields.io/badge/version-1.0.8-4e9a06)](https://github.com/BA7LCY/kira_plugin_nai_studio/releases)
 [![Kira](https://img.shields.io/badge/Kira-%E2%89%A53.0.2-3d7fbf)](https://github.com/BA7LCY/kira_plugin_nai_studio)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](https://www.python.org/)
 [![license](https://img.shields.io/badge/license-GPL--3.0-9aa0a6)](https://github.com/BA7LCY/kira_plugin_nai_studio/blob/main/LICENSE)
@@ -216,6 +216,7 @@
 <summary>AI 怎么选择 NAI 工具</summary>
 
 - 当前权限允许时，插件每轮提供同一份短 `nai` 入口，不把整套参数塞进工具定义；闲聊、点名画图和完成通知使用同一份定义与顺序。常驻入口不等于授权出图：真实新图动作会在提交前检查本轮点名、本插件图片回复或可信首轮委托，闲聊不应调用，完成通知轮仍禁止再次出图。
+- 聊天工具固定公开 `action` 和 `params`。示例：`{"action":"prepare","params":{"operation":"generate","fields":["characters","references"]}}`。`inspect` 可用 `fields` 选择原图参数，图片不含生成信息时不会借用上一次请求。
 - 参数拿不准时，用 `action=prepare` 查看操作和参数组的字段表，包含嵌套对象、数组元素及数值约束。随后将参数放在 `params` 对象里，或直接平铺在调用参数里；两种同时写时平铺字段优先。`prepare` 只返回说明，不改变工具定义、不保存方案、不提交任务，也不出图。
 - 生成、改图、精准参考、图片工具、完整方案等原有能力仍在。直接调用时会自动补加载实际用到的动作和参数组，但仍逐项校验字段，并重查真实用户的当前权限；缺图、越权或未知字段不会绕过检查。
 - 接单返回提交事实和下一步，由模型用自己的话转述，不重复提交或生成。完成回复只按真实投递结果：未确认发送不会说已发送，生成/发送未知、取消和部分成功分别说明；完成轮不调用工具补发，也不描绘未见到的图片。

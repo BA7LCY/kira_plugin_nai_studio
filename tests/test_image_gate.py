@@ -230,9 +230,11 @@ class ImageGateTests(unittest.IsolatedAsyncioTestCase):
         for preview in (False, "false", "0"):
             with self.subTest(preview=preview):
                 event = self.batch("先别画，预览一下")
-                self.assert_blocked(await self.plugin.tools(event)[0].execute(
+                result = self.decoded(await self.plugin.tools(event)[0].execute(
                     event, action="generate", params={"prompt": "a cat", "preview": preview}
                 ))
+                self.assertEqual(result["状态"], "参数不对")
+                self.assertIn("预览", result["说明"])
         self.assert_no_effect()
 
     async def test_flat_false_beats_nested_preview_true(self):
@@ -356,9 +358,6 @@ class ImageGateTests(unittest.IsolatedAsyncioTestCase):
         request = LLMRequest(tool_set=ToolSet())
         await self.plugin.inject(event, request, TagSet())
         hints = [prompt for prompt in request.user_prompt if prompt.name == "nai_studio_turn"]
-        self.assertEqual(len(hints), 1)
-        self.assertFalse(hints[0].persist)
-        self.assertIn("不要调用 NAI 出图", hints[0].content)
-        self.assertIn("prepare", hints[0].content)
+        self.assertEqual(hints, [])
         self.assertFalse(any(prompt.name.startswith("nai_studio") for prompt in request.system_prompt))
         self.assert_no_effect()

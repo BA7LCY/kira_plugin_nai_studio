@@ -51,6 +51,12 @@ class InspectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("画面：1girl, solo, a tree", text)
         self.assertEqual(lines[-1], "来源：图片自带的生成信息")
 
+    async def test_selected_metadata_excludes_other_fields(self):
+        png = tools.png_with_text("Comment", json.dumps(tools.NAI_COMMENT))
+        result = json.loads(await self.inspect(png, fields=["seed"]))
+        self.assertEqual(result["字段"], {"seed": 123456789})
+        self.assertEqual(result["缺失"], [])
+
     async def test_a_long_prompt_is_shown_whole(self):
         prompt = "1girl, " + "x" * 600
         negative = "lowres, " + "y" * 500
@@ -66,17 +72,13 @@ class InspectTests(unittest.IsolatedAsyncioTestCase):
         text = await self.inspect()
         self.assertEqual(text, "这张图没有带生成信息")
 
-    async def test_request_metadata_fills_in_for_an_empty_picture(self):
+    async def test_empty_picture_does_not_borrow_last_request(self):
         await StudioTool(self.plugin, "nai_generate", "", {}).execute(
             fixtures.event(), prompt="a tree"
         )
         await self.finish()
         text = await self.inspect()
-        lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("上次请求是这样的，种子 7，"))
-        self.assertIn("512x512", lines[0])
-        self.assertIn("a tree", text)
-        self.assertEqual(lines[-1], "来源：这张图没带生成信息，下面按最近一次绘图的参数说明")
+        self.assertEqual(text, "这张图没有带生成信息")
 
     async def test_a_stalled_download_is_bounded_and_explained(self):
         async def slow(image, seconds=20):

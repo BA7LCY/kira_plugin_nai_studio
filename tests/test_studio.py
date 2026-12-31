@@ -1783,7 +1783,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.repo.jobs()[0]["state"], "send_uncertain")
         self.plugin.client.generate.assert_awaited_once()
 
-    async def test_a_turn_without_nai_gets_the_fixed_tools_and_a_turn_hint(self):
+    async def test_a_turn_without_nai_gets_fixed_tools_without_a_hint(self):
         """没点名也挂同一份小定义；意图只写用户消息末尾，不进系统提示。"""
         tags = TagSet()
         request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
@@ -1794,9 +1794,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("nai_studio_tools", names, "generic turns get no drawing nudge")
         self.assertNotIn("nai_studio", names)
         hints = [prompt for prompt in request.user_prompt if prompt.name == "nai_studio_turn"]
-        self.assertEqual(len(hints), 1)
-        self.assertFalse(hints[0].persist)
-        self.assertIn("没有点名", hints[0].content)
+        self.assertEqual(hints, [])
 
         request = LLMRequest(tool_set=ToolSet(self.plugin.tools(event())))
         await self.plugin.ensure_tools(event(text="正常说一句"), request, TagSet())

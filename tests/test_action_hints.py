@@ -11,11 +11,11 @@ import unittest
 import test_studio as fixtures
 from kira_plugin_nai_studio.core.tool_catalog import tool_specs
 from kira_plugin_nai_studio.core.tool_discovery import (
-    ENTRY_DESCRIPTION,
     CallProblem,
     ToolScope,
     alternative_actions,
     prepare_scope,
+    project_spec,
     validate_call,
 )
 from kira_plugin_nai_studio.main import NaiStudio
@@ -46,14 +46,9 @@ class CallProblemFactsTests(unittest.TestCase):
         )
         self.assertIsInstance(caught.exception, ValueError)
 
-    def test_an_unprepared_action_lists_what_is_loaded(self):
+    def test_previous_lookup_does_not_limit_another_action(self):
         scope = prepare_scope({"operation": "inspect"}, self.specs, ToolScope())
-        with self.assertRaises(CallProblem) as caught:
-            validate_call("generate", {"prompt": "a tree"}, self.specs, scope)
-        self.assertEqual(
-            caught.exception.facts,
-            {"原因码": "not_prepared", "动作": "generate", "已加载": ["inspect"]},
-        )
+        validate_call("generate", {"prompt": "a tree"}, self.specs, scope)
 
     def test_an_unknown_field_lists_the_field_names(self):
         scope = prepare_scope({"operation": "generate"}, self.specs, ToolScope())
@@ -100,16 +95,10 @@ class EntryMappingTests(unittest.TestCase):
     """常驻入口只多一行数据，说明常见说法对应哪个动作。"""
 
     def test_the_entry_line_maps_common_words_to_actions(self):
-        self.assertIn("常见说法对应动作", ENTRY_DESCRIPTION)
-        for piece in (
-            "模糊查词 tags",
-            "查参数 inspect",
-            "放大 upscale",
-            "处理现成图 augment",
-        ):
-            self.assertIn(piece, ENTRY_DESCRIPTION)
-        self.assertNotIn("请先", ENTRY_DESCRIPTION)
-        self.assertNotIn("请改", ENTRY_DESCRIPTION)
+        entry = project_spec(catalog()).description
+        for piece in ("提取原图提示词/参数 inspect", "放大 upscale", "处理现成图 augment"):
+            self.assertIn(piece, entry)
+        self.assertNotIn("Danbooru", entry)
 
 
 class ErrorReplyTests(unittest.IsolatedAsyncioTestCase):

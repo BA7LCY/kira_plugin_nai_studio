@@ -225,6 +225,18 @@ class ResultTests(unittest.IsolatedAsyncioTestCase):
             fixtures.event(), **kwargs
         )
 
+    async def test_cancel_without_target_is_safe_and_all_is_explicit(self):
+        self.plugin.worker.cancel = AsyncMock(return_value=0)
+        payload = json.loads(await self.cancel())
+        self.assertEqual(payload["状态"], "参数不对")
+        self.assertIn("请指定 task_id、index", payload["说明"])
+        self.plugin.worker.cancel.assert_not_awaited()
+        result = await self.cancel(all=True)
+        self.assertIn("取消了 0 个本地任务", result)
+        self.plugin.worker.cancel.assert_awaited_once_with(
+            self.plugin.owner(fixtures.event()), ""
+        )
+
     async def test_cancel_by_index_points_at_the_listed_task(self):
         await self.generate(count=2)
         payload = json.loads(await self.cancel(index=5))

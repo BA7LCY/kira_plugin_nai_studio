@@ -34,6 +34,7 @@ from kira_plugin_nai_studio.core.tool_discovery import (
     infer_scope,
     operation_spec,
     prepare_scope,
+    prepare_scope_description,
     project_spec,
     reject_identity_fields,
     source_specs,
@@ -93,7 +94,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
         self.assertNotIn("prompt", spec.properties)
         self.assertNotIn("director", spec.properties)
         self.assertIn("params", spec.properties)
-        self.assertEqual(set(spec.properties["operation"]["enum"]), set(self.source))
+        self.assertEqual(set(spec.properties), {"action", "params"})
         self.assertNotIn("备用", spec.description)
         self.assertNotIn("Danbooru", spec.description)
 
@@ -103,7 +104,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
         spec = project_spec(specs)
         self.assertIn("prepare", spec.properties["action"]["enum"])
         self.assertIn("Danbooru", spec.description)
-        self.assertIn("tags", spec.properties["operation"]["enum"])
+        self.assertIn("tags", spec.properties["action"]["enum"])
 
     def test_named_generation_does_not_narrow_the_visible_definition(self):
         """动作名全给、字段不进定义：这一轮的 scope 只决定执行时校验哪些字段。"""
@@ -193,12 +194,13 @@ class DiscoveryProjectionTests(unittest.TestCase):
                 scope = infer_scope(text, active=False)
                 self.assertTrue(scope.preview_only)
                 ready = prepare_scope({"operation": "generate"}, self.specs, scope)
+                self.assertTrue(scope.preview_only)
                 self.assertTrue(ready.preview_only)
+                self.assertEqual(ready.operations, {"generate"})
                 preview_enum = operation_spec(
-                    self.source["generate"], ready.for_action("generate")
+                    self.source["generate"], scope.for_action("generate")
                 ).properties["preview"]["enum"]
-                self.assertIn(True, preview_enum)
-                self.assertIn(False, preview_enum)
+                self.assertEqual(preview_enum, [True])
         self.assertFalse(infer_scope("不要预览，直接用 NAI 画一张", active=True).preview_only)
 
     def test_preview_together_with_a_real_generation_means_draw_now(self):
@@ -209,14 +211,16 @@ class DiscoveryProjectionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertFalse(infer_scope(text, active=True).preview_only)
 
-    def test_prepare_accumulates_groups_for_same_operation_but_clears_on_switch(self):
+    def test_prepare_is_read_only_and_does_not_accumulate_groups(self):
         first = prepare_scope(
             {"operation": "generate", "features": ["director"]}, self.specs, ToolScope()
         )
-        second = prepare_scope({"features": ["sampling"]}, self.specs, first)
-        self.assertEqual(second.features, frozenset({"director", "sampling"}))
+        second = prepare_scope({"operation": "generate", "features": ["sampling"]}, self.specs, first)
+        self.assertEqual(second.features, frozenset({"sampling"}))
+        self.assertNotIn("references", operation_spec(self.source["generate"], second.for_action("generate")).properties)
         other = prepare_scope({"operation": "status"}, self.specs, second)
         self.assertFalse(other.features)
+        self.assertEqual(other.operations, {"status"})
         self.assertNotIn(
             "references",
             operation_spec(self.source["generate"], other.for_action("generate")).properties,
@@ -255,8 +259,8 @@ class DiscoveryProjectionTests(unittest.TestCase):
         ).properties
         self.assertIn("enhance", properties)
         self.assertNotIn("negative", properties)
-        self.assertIn("ai_upscale", project_spec(specs).properties["operation"]["enum"])
-        self.assertNotIn("ai_upscale", project_spec(self.specs).properties["operation"]["enum"])
+        self.assertIn("ai_upscale", project_spec(specs).properties["action"]["enum"])
+        self.assertNotIn("ai_upscale", project_spec(self.specs).properties["action"]["enum"])
         self.assertNotIn(
             "enhance",
             operation_spec(
@@ -272,27 +276,91 @@ class DiscoveryProjectionTests(unittest.TestCase):
         self.assertEqual(spec.properties["effect"]["enum"], ["bg-removal"])
         self.assertTrue({"mood", "defry", "prompt"}.isdisjoint(spec.properties))
         self.assertNotIn("happy", json.dumps(spec.properties))
-        self.assertIn("emotion", project_spec(self.specs).properties["effect_name"]["enum"])
-        changed = prepare_scope({"effect_name": "emotion"}, self.specs, scope)
+        self.assertIn("emotion", self.source["augment"].properties["effect"]["enum"])
+        with self.assertRaises(ValueError):
+            prepare_scope({"effect_name": "emotion"}, self.specs, scope)
+        changed = prepare_scope({"operation": "augment", "effect_name": "emotion"}, self.specs, ToolScope())
         self.assertIn(
             "mood", operation_spec(self.source["augment"], changed.for_action("augment")).properties
         )
 
-    def test_runtime_accepts_only_loaded_fields_and_source_action(self):
+    def test_augment_effect_does_not_survive_switching_actions(self):
+        scope = prepare_scope(
+            {"operation": "augment", "effect_name": "bg-removal"}, self.specs, ToolScope()
+        )
+        switched = prepare_scope({"operation": "find"}, self.specs, scope)
+        self.assertEqual(switched.effect, "")
+        self.assertEqual(switched.operations, {"find"})
+        with self.assertRaises(ValueError):
+            prepare_scope(
+                {"operation": "find", "effect_name": "bg-removal"}, self.specs, scope
+            )
+
+    def test_action_specific_field_guidance_does_not_reuse_generation_prompt(self):
+        for action, expected in (
+            ("generate", "完整画面描述"),
+            ("edit", "只写要改变的内容"),
+            ("inpaint", "圈内要改成的内容"),
+            ("outpaint", "扩出来的区域"),
+            ("augment", "emotion 写表情之外"),
+        ):
+            with self.subTest(action=action):
+                spec = operation_spec(
+                    self.source[action],
+                    ToolScope(action, frozenset(FEATURE_FIELDS)).for_action(action),
+                )
+                self.assertIn(expected, spec.properties["prompt"]["description"])
+        self.assertNotIn(
+            "多人分别写 characters",
+            operation_spec(
+                self.source["inpaint"], ToolScope("inpaint").for_action("inpaint")
+            ).properties["prompt"]["description"],
+        )
+
+    def test_common_management_and_image_phrases_route_to_the_right_action(self):
+        for text, expected in (
+            ("提取一下提示词", "inspect"),
+            ("提取提示词看看如何上色", "inspect"),
+            ("增强重绘", "generate"),
+            ("取消生成，查标签", "cancel"),
+            ("我的画风有哪些", "presets"),
+            ("看看我的素材", "assets"),
+            ("取消第二个", "cancel"),
+            ("把上一张再发一遍", "resend"),
+            ("把这张图改成夜景", "edit"),
+            ("把背景去掉", "augment"),
+            ("看看我的图库", "find"),
+            ("还有多少张", "status"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(infer_scope(text, active=True).operation, expected)
+
+    def test_schema_exposes_real_ranges_and_cancel_safety(self):
+        generate = operation_spec(
+            self.source["generate"], ToolScope("generate", frozenset(FEATURE_FIELDS))
+        )
+        self.assertEqual(generate.properties["scale"]["minimum"], 1)
+        self.assertEqual(generate.properties["scale"]["maximum"], 20)
+        self.assertEqual(generate.properties["strength"]["maximum"], 1)
+        cancel = self.source["cancel"]
+        self.assertFalse(cancel.properties["all"]["default"])
+        self.assertEqual(cancel.properties["all"]["type"], "boolean")
+
+    def test_runtime_accepts_declared_fields_and_rejects_unknown_actions(self):
         scope = ToolScope("generate")
         validate_call("generate", {"prompt": "a tree", "count": 1}, self.specs, scope)
         for action, body in (
-            ("generate", {"prompt": "a tree", "steps": 18}),
-            ("status", {}),
             ("nai_generate", {}),
             ("generate", {"prompt": "a tree", "operation": "generate"}),
         ):
             with self.subTest(action=action, body=body):
                 with self.assertRaises(ValueError):
                     validate_call(action, body, self.specs, scope)
+        validate_call("generate", {"prompt": "a tree", "steps": 18}, self.specs, scope)
         scope = prepare_scope(
             {"operation": "generate", "features": ["sampling"]}, self.specs, scope
         )
+        self.assertEqual(scope.features, frozenset({"sampling"}))
         validate_call("generate", {"prompt": "a tree", "steps": 18}, self.specs, scope)
 
     def test_numeric_types_bounds_and_finiteness_are_not_weakened_by_projection(self):
@@ -309,7 +377,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
             "generate",
             {
                 "model": "nai-diffusion-4-5-full",
-                "vibe_refs": "all",
+                "prompt": "a tree", "vibe_refs": "all",
                 "references": [{"image_index": 2, "fidelity": 0.7}],
             },
             self.specs,
@@ -323,7 +391,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 with self.assertRaises(ValueError):
-                    validate_call("generate", body, self.specs, scope)
+                    validate_call("generate", {"prompt": "a tree", **body}, self.specs, scope)
 
     def test_recursive_identity_fields_are_rejected_even_in_open_recipe_objects(self):
         for body in (
@@ -339,10 +407,10 @@ class DiscoveryProjectionTests(unittest.TestCase):
 
     def test_disabled_generation_cannot_be_prepared(self):
         specs = catalog(enabled=False, allowlisted=False)
-        self.assertNotIn("generate", project_spec(specs).properties["operation"]["enum"])
+        self.assertNotIn("generate", project_spec(specs).properties["action"]["enum"])
         with self.assertRaises(ValueError):
             prepare_scope({"operation": "generate"}, specs, ToolScope())
-        self.assertIn("status", project_spec(specs).properties["operation"]["enum"])
+        self.assertIn("status", project_spec(specs).properties["action"]["enum"])
 
     def test_field_guide_preserves_real_nested_contracts_and_constraints(self):
         source = self.source["generate"]
@@ -372,7 +440,7 @@ class DiscoveryProjectionTests(unittest.TestCase):
         image = references["items"]["properties"]["image"]
         self.assertIn("图库编号", image["description"])
         self.assertEqual(references["items"]["properties"]["image_index"]["minimum"], 1)
-        self.assertLess(len(json.dumps(fields, ensure_ascii=False)), 20000)
+        self.assertLess(len(json.dumps(fields, ensure_ascii=False)), 12000)
 
     def test_the_visible_definition_is_one_small_fixed_block(self):
         """对外定义只有装载字段和 params：任何轮次、任何 scope 都是同一小块。"""
@@ -520,6 +588,10 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         fields = {item["字段"] for item in ready["字段"]}
         self.assertIn("references", fields)
         self.assertIn("说明", ready)
+        self.assertIn("动作说明", ready)
+        self.assertEqual(ready["动作说明"], prepare_scope_description("generate"))
+        self.assertLess(len(ready["动作说明"]), 160)
+        self.assertTrue(ready["动作说明"])
         self.assertEqual(self.plugin.repo.state(self.plugin.owner(batch)), before)
         self.assertEqual(self.plugin.repo.jobs(), [])
         await self.plugin.ensure_tools(batch, request, TagSet())
@@ -532,7 +604,7 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         batch = self.batch()
         tool = self.plugin.tools(batch)[0]
         await tool.execute(batch, action="prepare", operation="generate", features=["sampling"])
-        self.assertIn("generate", self.plugin.tools(batch)[0].scope.operations)
+        self.assertNotIn("generate", self.plugin.tools(batch)[0].scope.operations)
         self.assertNotIn("steps", self.plugin.tools(batch)[0].parameters["properties"])
         for fresh in (self.batch(user="bob"), self.batch(), self.batch(text="另一条消息")):
             with self.subTest(user=self.plugin.sender(fresh).user_id):
@@ -558,7 +630,7 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("已提交", dumped)
         self.assertEqual(self.plugin.repo.jobs(), [])
 
-    async def test_preview_only_defaults_to_preview_but_an_explicit_false_wins(self):
+    async def test_preview_only_defaults_to_preview_and_cannot_be_lowered(self):
         batch = self.batch(text="只预览，不要生成：用 NAI 画一张")
         seen = []
 
@@ -571,9 +643,16 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         result = await tool.execute(batch, action="generate", prompt="a tree")
         self.assertTrue(seen[-1]["preview"])
         self.assertEqual(result["状态"], "预览")
-        result = await tool.execute(batch, action="generate", prompt="a tree", preview=False)
-        self.assertFalse(seen[-1]["preview"])
-        self.assertEqual(result["状态"], "已提交")
+        for value in (False, 0, "false", "0"):
+            with self.subTest(value=value):
+                result = await tool.execute(batch, action="generate", prompt="a tree", preview=value)
+                self.assertIn("参数不对", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(len(seen), 1)
+        for value in ():
+            with self.subTest(value=value):
+                result = await tool.execute(batch, action="generate", prompt="a tree", preview=value)
+                self.assertIn("参数不对", json.dumps(result,ensure_ascii=False))
+        self.assertEqual(len(seen), 1)
         await tool.execute(batch, action="prepare", operation="upscale")
         result = await tool.execute(batch, action="upscale")
         self.assertIn("不会提交", result)
@@ -1009,7 +1088,7 @@ class DiscoveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_final_result_releases_prepared_scope(self):
         batch = self.batch()
         await self.plugin.tools(batch)[0].execute(batch, action="prepare", operation="generate")
-        self.assertIn("generate", self.plugin.tools(batch)[0].scope.operations)
+        self.assertNotIn("generate", self.plugin.tools(batch)[0].scope.operations)
         await self.plugin.clear_tool_scope(batch, "done")
         self.assertNotIn("generate", self.plugin.tools(batch)[0].scope.operations)
         self.assertIn(

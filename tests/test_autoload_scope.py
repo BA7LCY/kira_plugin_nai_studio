@@ -1,9 +1,4 @@
-"""直接点名未加载的动作或参数组时，同一请求内先补加载（T3-b）。
-
-低能力模型常省略 prepare 直接调用，过去会卡在「这个动作还没加载」上多走一轮。
-这里守住：直接点名动作能出预览、点名参数组能补组、权限/预览/校验仍按原顺序，
-并且补过加载的回包带「已自动加载」标记。
-"""
+"""查参只读；直接调用按本次字段执行。"""
 
 import tempfile
 import unittest
@@ -51,7 +46,7 @@ class AutoloadScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prepared["状态"], "已准备", prepared)
         result = await self.call(event, action="generate", prompt="a tree", preview=True)
         self.assertEqual(result["状态"], "预览", result)
-        self.assertIs(result.get("已自动加载"), True, result)
+        self.assertNotIn("已自动加载", result)
 
     async def test_a_named_field_group_is_loaded_for_the_same_call(self):
         # 只加载 generate 不带参数组，随后给 seed 时应在同一次调用里补上 sampling。
@@ -62,7 +57,7 @@ class AutoloadScopeTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result["状态"], "预览", result)
         self.assertEqual(result.get("种子"), 123, result)
-        self.assertIs(result.get("已自动加载"), True, result)
+        self.assertNotIn("已自动加载", result)
 
     async def test_references_auto_load_the_director_group(self):
         # 直接给 references 也要能触发补加载，并落到「需要附图」这一步而不是「尚未加载」。
@@ -76,14 +71,8 @@ class AutoloadScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["状态"], "参数不对", result)
         self.assertEqual(result["说明"], "精确参考需要附图", result)
 
-    async def test_prepare_stops_after_four_operations(self):
-        # 一次准备最多四个动作；第五个如实回原因码和已加载清单，不静默丢掉。
-        event = fixtures.event(user="alice", text="工具准备上限")
-        self.ctx.sessions[event.sid] = event.session
-        for name in ("inspect", "presets", "tags", "status"):
-            prepared = await self.prepare(event, operation=name)
-            self.assertEqual(prepared["状态"], "已准备", (name, prepared))
-        refused = await self.prepare(event, operation="tasks")
-        self.assertEqual(refused["状态"], "拒绝", refused)
-        self.assertEqual(refused["原因码"], "too_many_prepared", refused)
-        self.assertEqual(len(refused["已加载"]), 4, refused)
+    async def test_fifth_lookup_has_no_previous_actions(self):
+        for name in ("inspect", "presets", "tags", "status", "tasks"):
+            prepared = await self.prepare(operation=name)
+            self.assertEqual(prepared["已加载"], [name])
+        self.assertEqual(self.plugin.repo.jobs(), [])

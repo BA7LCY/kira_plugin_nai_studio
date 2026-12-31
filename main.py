@@ -158,10 +158,9 @@ from .core.tool_discovery import (
     ScopeMemory,
     ToolScope,
     alternative_actions,
-    field_guide,
     infer_scope,
     normalize_types,
-    prepare_scope,
+    prepare_result,
     project_spec,
     reject_identity_fields,
     validate_call,
@@ -689,37 +688,6 @@ class NaiTool(StudioTool):
             used.add("references")
         return {name for name, fields in FEATURE_FIELDS.items() if fields & used}
 
-    def autoload_scope(self, action, payload, live):
-        """动作、参数组或图片工具还没加载时，给出补加载后的作用域；已经够用返回 None。
-
-        模型常常直接点名动作而不先 prepare，过去会卡在“还没加载”上再走一轮。
-        这里只补它这次真正用到的参数组，同一个请求继续走原有校验，权限、白名单
-        和预览守卫仍在后面按原顺序生效。
-        """
-        if action not in {item.name.removeprefix("nai_") for item in live.catalog}:
-            return None
-        scope = live.scope
-        groups = self.needed_groups(action, payload)
-        effect = ""
-        if action == "augment" and isinstance(payload.get("effect"), str):
-            effect = payload["effect"].strip().lower()
-        missing = (
-            action not in scope.operations
-            or bool(groups - set(scope.features))
-            or (action == "augment" and bool(effect) and effect != scope.effect)
-        )
-        if not missing:
-            return None
-        return prepare_scope(
-            {
-                "operation": action,
-                "features": sorted(groups) if action in IMAGE_OPERATIONS else [],
-                "effect_name": effect,
-            },
-            live.catalog,
-            scope,
-        )
-
     @staticmethod
     def merge_facts(result, facts):
         """回包是字典或 json 文本时补上事实字段；解析不了就原样返回。"""
@@ -775,70 +743,46 @@ class NaiTool(StudioTool):
             if self._scope_context is not None and self._scope_context != context:
                 raise ValueError("这不是当前用户本轮的工具，请从本轮的短入口重新准备")
             self._scope_context = context
-            # 配置、权限和可信输入每次重读，不靠旧工具对象或模型传入的上下文。
-            live = self.plugin.tools(event, scope_text=self.scope_text)[0]
+            live = self.plugin.tools(event)[0]
             self.refresh_state(live)
             action = kwargs.pop("action", "")
             if not isinstance(action, str):
                 raise ValueError("action 要是操作名")
             action = action.strip().lower()
+            params = kwargs.pop("params", {})
+            if isinstance(params, str):
+                try:
+                    params = json.loads(params)
+                except ValueError as exc:
+                    raise ValueError("params 要是对象，不是文本") from exc
+            if not isinstance(params, dict):
+                raise ValueError("params 要是对象")
+            reject_identity_fields(params)
+            kwargs = {**params, **kwargs}
             if action == "prepare":
-                scope = prepare_scope(kwargs, live.catalog, live.scope)
-                self.plugin._tool_scope_memory.put(context, live.input_text, scope)
-                live = self.plugin.tools(event, scope_text=self.scope_text)[0]
-                self.refresh_state(live)
-                prepared = kwargs.get("operation")
-                prepared = prepared.strip().lower() if isinstance(prepared, str) and prepared.strip() else scope.operation
-                target = next((item for item in live.catalog if item.name == "nai_" + prepared), None)
-                if target is None:
-                    raise ValueError("这个操作当前未提供：" + prepared)
-                return json.dumps({
-                    "状态": "已准备", "操作": prepared, "已加载": sorted(scope.operations),
-                    "参数组": sorted(scope.features), "字段": field_guide(target, scope.for_action(prepared)),
-                    "说明": "这一步只给字段说明，没有提交或出图；下一步把参数放进 params 调用。",
-                }, ensure_ascii=False)
-            params = kwargs.pop("params", None)
-            if params is not None:
-                if isinstance(params, str):
-                    try:
-                        params = json.loads(params)
-                    except ValueError:
-                        raise ValueError("params 要是对象，不是文本")
-                if not isinstance(params, dict):
-                    raise ValueError("params 要是对象")
-                # 平铺写的字段优先；params 只是给「照字段表填」的一条正经通道。
-                kwargs = {**params, **kwargs}
-                reject_identity_fields(kwargs)
-            auto_loaded = self.autoload_scope(action, kwargs, live)
-            if auto_loaded is not None:
-                self.plugin._tool_scope_memory.put(context, live.input_text, auto_loaded)
-                live = self.plugin.tools(event, scope_text=self.scope_text)[0]
-                self.refresh_state(live)
-            if live.scope.preview_only:
-                if action in IMAGE_OPERATIONS:
-                    # 显式传的 preview 优先；没传才按这轮只预览处理。
-                    kwargs.setdefault("preview", True)
-                elif action in {"inpaint", "outpaint", "upscale", "augment", "ai_upscale", "reroll", "sample"}:
+                return json.dumps(prepare_result(kwargs, live.catalog, live.scope), ensure_ascii=False,
+                                  separators=(",", ":"))
+            if action in IMAGE_OPERATIONS and "director" in kwargs:
+                if "references" in kwargs:
+                    raise ValueError("references 和 director 只能填一个")
+                kwargs["references"] = kwargs.pop("director")
+            scope = ToolScope(action, self.needed_groups(action, kwargs), preview_only=live.scope.preview_only)
+            corrections = normalize_types(action, kwargs, live.catalog, scope)
+            if scope.preview_only and action in self.IMAGE_ACTIONS:
+                if action not in IMAGE_OPERATIONS:
                     raise ValueError("这项操作没有只预览模式，这轮不会提交或出图")
+                if kwargs.get("preview", True) is not True:
+                    raise ValueError("本轮只要求预览，不能下调 preview 上限；未提交")
+                kwargs["preview"] = True
             refusal = self.plugin.ai_upscale_refusal(action, kwargs, live.input_text)
             if refusal is not None:
                 return refusal
-            corrections = normalize_types(action, kwargs, live.catalog, live.scope)
-            # 来源已由适配层验证；prepare、型号参数和旧工具加载状态都不是出图授权。
-            # 只有 generate/edit 的真实预览无副作用，布尔值归一后才可豁免。
-            if (
-                action in self.IMAGE_ACTIONS
-                and context.source != "delegated"
-                and self.plugin.route(event)[0] not in {"explicit", "reply"}
-                and not (action in IMAGE_OPERATIONS and kwargs.get("preview") is True)
-            ):
-                raise ValueError(
-                    "本轮没有点名 NAI，也没有回复本插件图片；这次没有提交或出图。"
-                    "不要再尝试 NAI 生图，改用本轮其他绘图工具。"
-                )
-            # 两条参数通道都先校正布尔值，再按设置与用户点名确定型号。
+            if (action in self.IMAGE_ACTIONS and context.source != "delegated"
+                    and self.plugin.route(event)[0] not in {"explicit", "reply"}
+                    and not (action in IMAGE_OPERATIONS and kwargs.get("preview") is True)):
+                raise ValueError("本轮没有点名 NAI，也没有回复本插件图片；这次没有提交或出图。不要再尝试 NAI 生图，改用本轮其他绘图工具。")
             self.settle_model(event, kwargs, live)
-            validate_call(action, kwargs, live.catalog, live.scope)
+            validate_call(action, kwargs, live.catalog, scope)
         except PreparedLimitError as exc:
             facts = dict(exc.facts)
             if corrections:
@@ -865,8 +809,6 @@ class NaiTool(StudioTool):
             event, **kwargs
         )
         facts = {}
-        if auto_loaded is not None:
-            facts["已自动加载"] = True
         if corrections:
             facts["已修正"] = corrections
         return self.merge_facts(result, facts)
@@ -2058,7 +2000,7 @@ class NaiStudio(BasePlugin):
         image="",
         previous=False,
         seed=_UNSET_INPUT,
-        raw=False,
+        raw=_UNSET_INPUT,
         fragments=None,
         characters=None,
         characters_from="",
@@ -2100,6 +2042,8 @@ class NaiStudio(BasePlugin):
             raise ValueError("new_combination 必须是布尔值")
         if not isinstance(recipe, str):
             raise ValueError("方案编号或名称必须为文字")
+        if raw is _UNSET_INPUT:
+            raw = bool(recipe)
         if recipe:
             if new_combination:
                 raise ValueError("完整方案不重新选分类片段；换组合请沿用原画面描述和片段进行生成")
@@ -2115,7 +2059,7 @@ class NaiStudio(BasePlugin):
                 event, recipe, prompt=prompt, model=model, count=count, mode=recipe_mode,
                 selected_fields=selected_fields, overrides=overrides, inputs=inputs, apply_inputs=apply_inputs,
                 size=size, steps=steps, scale=scale, strength=strength, noise=noise, seed=seed,
-                preview=preview, asset=asset, asset_mode=asset_mode, edit=_edit,
+                preview=preview, asset=asset, asset_mode=asset_mode, edit=_edit, raw=raw, quality=quality,
             )
         if recipe_mode != "all" or selected_fields or overrides is not None or inputs is not None or apply_inputs is not None:
             raise ValueError("方案套用字段需要同时指定 recipe")
@@ -2933,7 +2877,8 @@ class NaiStudio(BasePlugin):
     async def _generate_recipe(self, event, selector, *, prompt=None, model=None, count=1, mode="all",
                                selected_fields=(), overrides=None, inputs=None, apply_inputs=None,
                                size=None, steps=None, scale=None, strength=_UNSET_INPUT, noise=_UNSET_INPUT,
-                               seed=_UNSET_INPUT, preview=False, asset="", asset_mode="", edit=False):
+                               seed=_UNSET_INPUT, preview=False, asset="", asset_mode="", edit=False,
+                               raw=True, quality=""):
         """方案读取和图片校验先完成，提交时只使用本次不可变准备结果。"""
         caller = self.invocations.capture(event).context.caller
         if type(preview) is not bool:
@@ -2972,7 +2917,7 @@ class NaiStudio(BasePlugin):
             explicit=explicit, inputs=selected_inputs, apply_inputs=apply_inputs,
         )
         self._recipe_check_caller(event, caller)
-        request = prepared.request
+        request = self.quality_request(prepared.request, quality)
         self.model_allowed(event, family(request.model))
         if not isinstance(request.prompt, str) or not request.prompt.strip() or len(request.prompt) > 12000:
             raise ValueError("画面描述需为 1-12000 字符")
@@ -2985,7 +2930,9 @@ class NaiStudio(BasePlugin):
             request = request_snapshot(replace(request, width=width, height=height))
         if preview:
             result = application_record(prepared)
-            result["request"].update(width=request.width, height=request.height)
+            result["request"].update(width=request.width, height=request.height, prompt=request.prompt,
+                                     quality=request.quality)
+            result["raw"] = raw
             return json.dumps({**self.preview_facts(request, count), "套用": result}, ensure_ascii=False)
         vibe_id, director_ids = "", []
         if prepared.image_data is not None:
@@ -2998,7 +2945,7 @@ class NaiStudio(BasePlugin):
             normalized = await asyncio.to_thread(image_bytes, data)
             director_ids.append(await asyncio.to_thread(self.repo.reference, caller.owner, normalized))
         self._recipe_check_caller(event, caller)
-        key = json.dumps({"request": asdict(request), "count": count, "raw": True,
+        key = json.dumps({"request": asdict(request), "count": count, "raw": raw,
                           "vibe": vibe_id, "director": director_ids}, sort_keys=True)
         claims = self.extra(event).setdefault("nai_studio_claims", {})
         if key in claims:
@@ -3006,7 +2953,7 @@ class NaiStudio(BasePlugin):
         claims[key] = "preparing"
         try:
             result = await self.submit(
-                event, request, request.prompt, count, raw=True, vibe=vibe_id, director=director_ids,
+                event, request, request.prompt, count, raw=raw, vibe=vibe_id, director=director_ids,
                 source_recipe={"id": prepared.recipe_id, "revision": prepared.recipe_revision,
                                "inputs": asdict(prepared.inputs)}, _claim_key=key,
             )
@@ -3286,7 +3233,15 @@ class NaiStudio(BasePlugin):
         reason = ERROR_LABELS.get(self.error_kind(job.get("error")), "没成")
         return f"没成（{reason}）"
 
-    async def nai_cancel(self, event, task_id="", index=0, **_):
+    async def nai_cancel(self, event, task_id="", index=0, all=False, **_):
+        if type(all) is not bool:
+            raise ValueError("all 必须是布尔值")
+        if all and (task_id or index):
+            raise ValueError("all=true 不能和 task_id 或 index 同时填写")
+        if not all and not task_id and not index:
+            raise ValueError("请指定 task_id、index，或明确传 all=true 取消全部活动任务")
+        if task_id and index:
+            raise ValueError("task_id 和 index 只选一种目标方式")
         if index and not task_id:
             jobs = self.repo.jobs(self.owner(event))[:10]
             if isinstance(index, bool) or not isinstance(index, int):
@@ -3878,8 +3833,8 @@ class NaiStudio(BasePlugin):
         )
         context, target = await self._action_context(event, requested)
         text = str(prompt or "").strip()
-        if len(text) > 16000:
-            raise ValueError("画面描述需为 1-16000 字符")
+        if len(text) > 4000:
+            raise ValueError("扩图描述最多 4000 字符")
         seed = 0 if seed is None else seed
         if type(seed) is not int or not 0 <= seed <= 4294967295:
             raise ValueError("种子要在 0 到 4294967295 之间")
@@ -4376,30 +4331,6 @@ class NaiStudio(BasePlugin):
         except (asyncio.TimeoutError, OSError) as exc:
             raise PictureUnavailable("这张图还没下载下来，稍后再试") from exc
 
-    @staticmethod
-    def request_metadata(snapshot):
-        """Shape the last stored request like parsed image metadata."""
-        if not isinstance(snapshot, dict):
-            return {}
-        info = {}
-        for source, target in (
-            ("model", "model"),
-            ("prompt", "prompt"),
-            ("negative_prompt", "negative"),
-            ("steps", "steps"),
-            ("scale", "scale"),
-            ("seed", "seed"),
-            ("width", "width"),
-            ("height", "height"),
-            ("sampler", "sampler"),
-            ("noise_schedule", "noise_schedule"),
-        ):
-            value = snapshot.get(source)
-            if value is None or value == "" or (target == "seed" and not value):
-                continue
-            info[target] = value
-        return info
-
     def missing_picture(self, detail=""):
         """A picture that cannot be read yet is a fact, not a parameter error."""
         logger.warning("解析元数据失败 %s", detail or "没有可读的图片")
@@ -4408,18 +4339,18 @@ class NaiStudio(BasePlugin):
             ensure_ascii=False,
         )
 
-    async def nai_inspect(self, event, image_index=None, **_):
+    async def nai_inspect(self, event, image_index=None, fields=None, **_):
         """Report generation settings; always answers within INSPECT_SECONDS."""
         try:
             return await asyncio.wait_for(
-                self.inspect_picture(event, image_index), INSPECT_SECONDS
+                self.inspect_picture(event, image_index, fields), INSPECT_SECONDS
             )
         except asyncio.TimeoutError:
             return self.missing_picture(f"超时 image_index={image_index}")
         except PictureUnavailable as exc:
             return self.missing_picture(f"image_index={image_index} 原因={exc}")
 
-    async def inspect_picture(self, event, image_index=None):
+    async def inspect_picture(self, event, image_index=None, fields=None):
         """Read one attached picture and summarise it in plain Chinese."""
         images = await candidates(event, self.ctx)
         if not images:
@@ -4444,16 +4375,7 @@ class NaiStudio(BasePlugin):
         except (OSError, ValueError) as exc:
             raise PictureUnavailable("这张图读不出来，稍后再试") from exc
         info = read_metadata(data)
-        provenance = ""
-        if info:
-            provenance = "来源：图片自带的生成信息"
-        else:
-            # A picture that carries nothing can still be described from the
-            # request that produced it, as long as the user is told which one.
-            info = self.request_metadata(self.repo.state(self.owner(event)).get("last"))
-            if info:
-                info["source"] = "request"
-                provenance = "来源：这张图没带生成信息，下面按最近一次绘图的参数说明"
+        provenance = "来源：图片自带的生成信息"
         logger.info(
             "解析元数据 image_index=%s source=%s 字段=%s",
             index,
@@ -4462,6 +4384,9 @@ class NaiStudio(BasePlugin):
         )
         if not info:
             return "这张图没有带生成信息"
+        if fields:
+            return json.dumps({"来源": provenance, "字段": {key: info[key] for key in fields if key in info},
+                               "缺失": [key for key in fields if key not in info]}, ensure_ascii=False)
         lines = metadata_facts(info)
         lines.append(provenance)
         return "\n".join(lines)
@@ -4802,7 +4727,7 @@ class NaiStudio(BasePlugin):
             event._nai_lease.task if context.source == "delegated" else self._upscale_text(event)
         )
         active = context.source == "delegated" or self.route(event)[0] in {"explicit", "reply"}
-        scope = self._tool_scope_memory.get(context, text) or infer_scope(text, active=active)
+        scope = infer_scope(text, active=active)
         mode = self.option("access", "mode", "nai5_allowlist")
         allowlisted = self.allowlisted(event)
         models = (
@@ -4841,6 +4766,8 @@ class NaiStudio(BasePlugin):
             text = " ".join(element.text for element in chain if isinstance(element, Text))
         except (AttributeError, IndexError):
             return "silent", self.option("access", "default_family", "nai4")
+        # 图库编号只定位图片，不代表用户选择了 NAI。
+        text = re.sub(r"(?i)(?<![a-z])nai-(?!diffusion[-_ ]?[45](?![0-9]))[a-z0-9_-]+", " ", text)
         match = re.search(r"(?<![A-Za-z])nai(?:-diffusion)?[-_ ]?([45])(?![0-9])", text, re.I)
         model = f"nai{match.group(1)}" if match else self.option(
             "access", "default_family", "nai4"
@@ -4895,11 +4822,6 @@ class NaiStudio(BasePlugin):
     TURN_HINTS = {
         "explicit": "这一轮用户点名了 NAI（型号 {model}）：要画图、改图、处理图片或管理图库就直接用 nai 工具，参数拿不准先 prepare。",
         "reply": "这一轮用户回复的是本插件发的消息：要接着画、改这张图或换个尺寸就用 nai 工具。",
-        "silent": (
-            "这一轮用户没有点名 NAI，也没有回复本插件图片：不要调用 NAI 出图、改图或处理成新图片；"
-            "字段说明先 prepare，只读查询、只预览不提交和用户要求的图库管理仍可用。"
-            "要画图请改用本轮其他绘图工具，闲聊不要调用。"
-        ),
         "optout": "用户这一轮说不要用 NAI：不要调用 nai 工具。",
     }
 
