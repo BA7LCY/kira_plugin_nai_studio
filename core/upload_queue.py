@@ -11,7 +11,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .upload_transport import Retryable, UnknownUpload, UploadError, upload, valid_url, validate
+from .upload_transport import (
+    Retryable,
+    UnknownUpload,
+    UploadError,
+    needs_image_fields,
+    upload,
+    valid_url,
+    validate,
+)
 
 MASK = "••••••••"
 PRIVATE = ("auth_value", "access_key", "secret_key", "headers", "params")
@@ -89,7 +97,7 @@ class UploadQueue:
                 (identity, target, state, url, time.time()),
             )
 
-    def schedule(self, identity, target, read, *, size=0):
+    def schedule(self, identity, target, read, *, size=0, metadata=None):
         key = (identity, target)
         if self.closed or not target:
             raise UploadError("自动上传已关闭")
@@ -100,7 +108,7 @@ class UploadQueue:
         cfg = dict(self.config())
         if not cfg.get("enabled") or destination(cfg) != target:
             raise UploadError("上传配置已改变，未向其他服务发送原图")
-        task = asyncio.create_task(self._run(identity, target, read, cfg))
+        task = asyncio.create_task(self._run(identity, target, read, cfg, metadata))
         self.pending[key] = task
         self.buffered += size
 
@@ -113,7 +121,7 @@ class UploadQueue:
         task.add_done_callback(finished)
         return task
 
-    async def _run(self, identity, target, read, cfg):
+    async def _run(self, identity, target, read, cfg, metadata):
         async with self.slots:
             try:
                 validate(cfg)
@@ -122,13 +130,13 @@ class UploadQueue:
                     if row[0] == "done":
                         return valid_url(row[1])
                     raise UnknownUpload("上次上传结果不明，请核对图床；未重复上传")
-                return await self._transfer(identity, target, read, cfg)
+                return await self._transfer(identity, target, read, cfg, metadata)
             except UploadError:
                 raise
             except Exception:
                 raise UnknownUpload("上传记录无法确认，未发送原图") from None
 
-    async def _transfer(self, identity, target, read, cfg):
+    async def _transfer(self, identity, target, read, cfg, metadata):
         try:
             data = await asyncio.to_thread(read)
             if data.startswith(b"\xff\xd8"):
@@ -139,6 +147,13 @@ class UploadQueue:
                 suffix, mime = ".png", "image/png"
             else:
                 raise UploadError("本地原图格式不支持")
+            extra = {}
+            if metadata is not None and needs_image_fields(cfg):
+                # 去重后才读取原图参数，同一次上传的有限重试共用这份快照。
+                try:
+                    extra["image_fields"] = await asyncio.to_thread(metadata, data)
+                except Exception:
+                    self.log.warning("原图参数不可读，已省略动态表单字段")
             date = datetime.now(timezone.utc).strftime("%Y%m%d")
             key = "/".join(
                 filter(None, (cfg["prefix"].strip("/"), date, secrets.token_hex(16) + suffix))
@@ -148,7 +163,7 @@ class UploadQueue:
                 if not current.get("enabled") or destination(current) != target:
                     raise UploadError("上传配置已改变，未继续上传")
                 try:
-                    link = await self.transport(cfg, key, data, mime)
+                    link = await self.transport(cfg, key, data, mime, **extra)
                     break
                 except Retryable:
                     if attempt == cfg["retries"]:

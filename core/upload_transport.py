@@ -143,7 +143,40 @@ def signed_put(cfg, key, data, now):
     return url, fields
 
 
-async def upload(cfg, key, data, mime):
+_FORM_FIELDS = {"{prompt}": "prompt", "{model}": "model"}
+_FIELD_LIMITS = {"prompt": 32768, "model": 256, "type": 64}
+
+
+def needs_image_fields(cfg):
+    return (
+        cfg["backend"] == "http"
+        and cfg["format"] == "multipart"
+        and any(value in _FORM_FIELDS for value in options(cfg, "params").values())
+    )
+
+
+def form_items(params, file_field, image_fields):
+    """只替换完整占位符，不递归解释图里的文字，也不把字段带到网址。"""
+    for name, template in params.items():
+        source = _FORM_FIELDS.get(template)
+        if source is None:
+            yield name, template
+            continue
+        value = image_fields.get(source)
+        if name == file_field or not isinstance(value, str) or not value.strip():
+            continue
+        # Worker 按 JS 字符串长度计数，补充平面字符占两个 UTF-16 单元。
+        limit = min(_FIELD_LIMITS[source], _FIELD_LIMITS.get(name, _FIELD_LIMITS[source]))
+        if source == "prompt":
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+        try:
+            if len(value) <= limit and len(value.encode("utf-16-le")) <= limit * 2:
+                yield name, value
+        except UnicodeEncodeError:
+            continue
+
+
+async def upload(cfg, key, data, mime, *, image_fields=None):
     validate(cfg)
     params = None
     body = data
@@ -161,7 +194,7 @@ async def upload(cfg, key, data, mime):
         method = cfg["format"].upper()
         if method == "MULTIPART":
             body = aiohttp.FormData()
-            for k, v in params.items():
+            for k, v in form_items(params, cfg["file_field"], image_fields or {}):
                 body.add_field(k, v)
             body.add_field(cfg["file_field"], data, filename=filename, content_type=mime)
             params, method = None, "POST"

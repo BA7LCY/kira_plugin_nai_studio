@@ -111,6 +111,21 @@ class OutpaintFlowTests(unittest.IsolatedAsyncioTestCase):
         request = self.plugin.client.generate.await_args.args[0]
         self.assertEqual(request.prompt, "a quiet lake")
 
+    async def test_outpaint_uses_selected_image_not_session_last(self):
+        event = fixtures.event()
+        selected = self.gallery_picture(self.clean, request={"prompt": "selected mountain"})
+        missing = self.gallery_picture(self.clean)
+        self.plugin.repo.save_state(self.plugin.owner(event), {
+            "last": {"prompt": "unrelated lake"},
+            "last_batch": [search.normalized_handle(selected), search.normalized_handle(missing)],
+        })
+        await self.plugin.nai_outpaint(event, index=1)
+        self.assertEqual(self.made_job()["request"]["prompt"], "selected mountain")
+        for params in ({"index": 2}, {"image": missing}):
+            with self.assertRaisesRegex(ValueError, "扩图要写一句"):
+                await self.plugin.nai_outpaint(event, **params)
+        self.plugin.client.generate.assert_awaited_once()
+
     async def test_outpaint_needs_a_prompt_somewhere(self):
         with self.assertRaisesRegex(ValueError, "扩图要写一句"):
             await self.plugin.nai_outpaint(

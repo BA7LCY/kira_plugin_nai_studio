@@ -411,6 +411,19 @@ def derived_request(last, *, width: int, height: int) -> dict:
     return request
 
 
+def upload_fields(job, data):
+    """只读取这张图的生成字段；普通 EXIF 备注不作为提示词。"""
+    fields = {}
+    for source in (job.get("request"), job.get("image_metadata"), read_metadata(data)):
+        if not isinstance(source, dict) or source.get("source") == "other":
+            continue
+        for name in ("prompt", "model"):
+            value = source.get(name)
+            if isinstance(value, str) and value.strip():
+                fields[name] = value
+    return fields
+
+
 def picture_metadata(data: bytes, request, *, model: str = "") -> bytes:
     """把生成参数写进官网和启动器都认的 PNG 文本块。
 
@@ -3360,7 +3373,7 @@ class NaiStudio(BasePlugin):
         if job["state"] in ACTIVE:
             raise ValueError("任务尚在处理")
         route = policy(self.plugin_cfg.get("upload", {}))
-        await self._send_result(event.sid, identity, await asyncio.to_thread(self.repo.image_path(identity).read_bytes),
+        await self._send_result(event.sid, job, await asyncio.to_thread(self.repo.image_path(identity).read_bytes),
                                 route, event.session.internal_id if route["delivery_mode"] == "link" else None, history=True)
         if route["delivery_mode"] == "link":
             return "已发送保存图片的链接，没有重新生成"
@@ -3414,12 +3427,13 @@ class NaiStudio(BasePlugin):
             raise ValueError("那张图已经被清理了，重发不了")
         data = await asyncio.to_thread(path.read_bytes)
         route = policy(self.plugin_cfg.get("upload", {}))
-        if route["delivery_mode"] == "link" and not self.repo.job(identity, self.scope(event, owner)):
-            raise ValueError("没有属于当前用户的图片")
-        await self._send_result(event.sid, identity, data, route,
-                                event.session.internal_id if route["delivery_mode"] == "link" else None, history=True)
         if route["delivery_mode"] == "link":
+            job = self.repo.job(identity, self.scope(event, owner))
+            if not job:
+                raise ValueError("没有属于当前用户的图片")
+            await self._send_result(event.sid, job, data, route, event.session.internal_id, history=True)
             return "已重发图片链接，没有重新生成"
+        await self.send_image(event.sid, data)
         logger.info(
             "重发 第 %d 张 id=%s 路径=%s 字节=%d 来源=%s",
             index,
@@ -3532,7 +3546,7 @@ class NaiStudio(BasePlugin):
         })
         self.repo.write_image(job["id"], picture)
         try:
-            await self._send_result(context.delivery.sid, job["id"], picture, route, context.delivery.session_id)
+            await self._send_result(context.delivery.sid, job, picture, route, context.delivery.session_id)
         except UploadError:
             raise
         except Exception:
@@ -3551,16 +3565,12 @@ class NaiStudio(BasePlugin):
         model = (state.get("last") or {}).get("model") or self.option("access", "default_family", "nai4")
         context, target = await self._action_context(event, model)
         route = policy(self.plugin_cfg.get("upload", {}))
-        source_request = state.get("last") or {}
         where = str(image or "").strip()
         if where:
             picked, data = await asyncio.to_thread(
                 self.gallery_pick, event, owner, where
             )
             identity = picked["id"]
-            stored_request = picked.get("request")
-            if isinstance(stored_request, dict) and stored_request:
-                source_request = stored_request
             origin = f"图库 {where}"
         else:
             batch = state.get("last_batch") or []
@@ -3577,7 +3587,9 @@ class NaiStudio(BasePlugin):
             if not path.is_file():
                 raise ValueError("那张图已经被清理了，放大不了")
             data = await asyncio.to_thread(path.read_bytes)
+            picked = await asyncio.to_thread(self.repo.job, identity, owner) or {}
             origin = f"第 {index} 张"
+        source_request = picked.get("request") or {}
         width, height = await asyncio.to_thread(image_size, data)
         await self._action_context(event, model, context)
         if local:
@@ -3616,7 +3628,7 @@ class NaiStudio(BasePlugin):
         bigger = await asyncio.to_thread(picture_metadata, bigger, request)
         self.repo.write_image(job["id"], bigger)
         await self._action_context(event, model, context)
-        await self._send_result(context.delivery.sid, job["id"], bigger, route, context.delivery.session_id)
+        await self._send_result(context.delivery.sid, job, bigger, route, context.delivery.session_id)
         logger.info(
             "放大 %s 原图=%dx%d 结果=%dx%d 字节=%d id=%s",
             origin,
@@ -3705,16 +3717,12 @@ class NaiStudio(BasePlugin):
         route = policy(self.plugin_cfg.get("upload", {}))
         # 图库卡片会拿任务请求补参数；从图库选图时用那张图自己的请求，
         # 免得卡片把上一次生成的提示词、步数、种子算到这张图上。
-        source_request = state.get("last") or {}
         where = str(image or "").strip()
         if where:
             picked, data = await asyncio.to_thread(
                 self.gallery_pick, event, owner, where
             )
             identity = picked["id"]
-            stored_request = picked.get("request")
-            if isinstance(stored_request, dict) and stored_request:
-                source_request = stored_request
             origin = f"图库 {where}"
         else:
             batch = state.get("last_batch") or []
@@ -3731,7 +3739,9 @@ class NaiStudio(BasePlugin):
             if not path.is_file():
                 raise ValueError("那张图已经被清理了，做不了图片工具")
             data = await asyncio.to_thread(path.read_bytes)
+            picked = await asyncio.to_thread(self.repo.job, identity, owner) or {}
             origin = f"第 {index} 张"
+        source_request = picked.get("request") or {}
         width, height = await asyncio.to_thread(image_size, data)
         await self._action_context(event, model, context)
         if action == AUGMENT_LOCAL_ACTION:
@@ -3780,7 +3790,7 @@ class NaiStudio(BasePlugin):
             # 三张图各自是一条任务、各自发一次；发送前再核一次聊天仍有效。
             await self._action_context(event, model, context)
             try:
-                await self._send_result(context.delivery.sid, made["id"], picture, route, context.delivery.session_id)
+                await self._send_result(context.delivery.sid, made, picture, route, context.delivery.session_id)
             except UploadError as exc:
                 delivery_errors.append(f"第 {position + 1} 张：{exc}")
             saved.append(
@@ -3874,16 +3884,12 @@ class NaiStudio(BasePlugin):
         seed = 0 if seed is None else seed
         if type(seed) is not int or not 0 <= seed <= 4294967295:
             raise ValueError("种子要在 0 到 4294967295 之间")
-        source_request = state.get("last") or {}
         where = str(image or "").strip()
         if where:
             picked, data = await asyncio.to_thread(
                 self.gallery_pick, event, owner, where
             )
             identity = picked["id"]
-            stored_request = picked.get("request")
-            if isinstance(stored_request, dict) and stored_request:
-                source_request = stored_request
         else:
             batch = state.get("last_batch") or []
             if not batch:
@@ -3899,7 +3905,10 @@ class NaiStudio(BasePlugin):
             if not path.is_file():
                 raise ValueError("那张图已经被清理了，做不了扩图")
             data = await asyncio.to_thread(path.read_bytes)
+            if not text:
+                picked = await asyncio.to_thread(self.repo.job, identity, owner)
         if not text:
+            source_request = (picked or {}).get("request") or {}
             text = str(source_request.get("prompt") or "").strip()
         if not text:
             raise ValueError("扩图要写一句扩出来画什么，比如「延伸的草地和天空」")
@@ -3977,7 +3986,7 @@ class NaiStudio(BasePlugin):
         )
         self.repo.write_image(job["id"], picture)
         await self._action_context(event, wire_model, context)
-        await self._send_result(context.delivery.sid, job["id"], picture, route, context.delivery.session_id)
+        await self._send_result(context.delivery.sid, job, picture, route, context.delivery.session_id)
         logger.info(
             "扩图 provider=%s 画布=%sx%s 原图=%sx%s 种子=%d 字节=%d id=%s",
             self.connection_label(provider),
@@ -4308,7 +4317,7 @@ class NaiStudio(BasePlugin):
         )
         self.repo.write_image(job["id"], data)
         await self._action_context(event, wire_model, context)
-        await self._send_result(context.delivery.sid, job["id"], data, route, context.delivery.session_id)
+        await self._send_result(context.delivery.sid, job, data, route, context.delivery.session_id)
         logger.info(
             "局部重画 provider=%s 画布=%sx%s 成品=%sx%s 原图=%sx%s 标记=%s seed=%d 字节=%d id=%s",
             self.connection_label(provider),
@@ -5178,9 +5187,12 @@ class NaiStudio(BasePlugin):
             raise ValueError("原聊天已失效，图片没有发送；请勿重新生成")
         return session
 
-    async def _send_result(self, sid, identity, data, route, expected=None, *, history=False):
+    async def _send_result(self, sid, job, data, route, expected=None, *, history=False):
         """新图后台上传；只有明确选择链接投递才等待 URL。"""
+        identity = job["id"]
         target = route.get("upload_target")
+        # 状态更新会原地替换任务字典，入队时绑定原图对应的两份记录。
+        metadata = partial(upload_fields, {key: job.get(key) for key in ("request", "image_metadata")})
         if route.get("delivery_mode") != "link":
             try:
                 if expected is None:
@@ -5190,13 +5202,15 @@ class NaiStudio(BasePlugin):
             finally:
                 if target and not history:
                     try:
-                        self.uploads.schedule(identity, target, lambda: data, size=len(data))
+                        self.uploads.schedule(identity, target, lambda: data, size=len(data), metadata=metadata)
                     except UploadError as exc:
                         logger.warning("后台上传未排队：%s", exc)
             return
         await self._delivery_session(sid, expected)
         try:
-            pending = self.uploads.schedule(identity, target, lambda: self.repo.image_path(identity).read_bytes())
+            pending = self.uploads.schedule(
+                identity, target, lambda: self.repo.image_path(identity).read_bytes(), metadata=metadata
+            )
             link = await asyncio.shield(pending)
         except UploadError as exc:
             raise UploadError(f"原图已生成，链接未投递：{exc}；不要重新生成") from None
@@ -5358,7 +5372,7 @@ class NaiStudio(BasePlugin):
         self.repo.transition(job, "sending", **route)
         sent = time.monotonic()
         try:
-            await self._send_result(job["sid"], job["id"], data, job, expected_session_id,
+            await self._send_result(job["sid"], job, data, job, expected_session_id,
                                     history=bool(job.get("manual_delivery")))
         except UploadError as exc:
             self.repo.transition(job, None, upload_failed=not isinstance(exc, LinkSendError), error=str(exc))

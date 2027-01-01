@@ -258,6 +258,18 @@
 - **自定义 HTTP**：默认 POST 表单，字段名 `file`。原始 POST/PUT 直接发送图片字节，地址支持 `{filename}`。返回 `{"data":{"url":"https://img.example.com/a.png"}}` 时填 `data.url`；也支持纯文本直链。相对路径可配置链接前缀。鉴权内容填写完整值，保存后用圆点代替，保持不动即沿用。
 - **S3 / R2**：填写支持路径式 PUT 的服务端点、区域、桶和专用写入凭据。公开访问域名另填桶对应的访问根地址。默认对象路径为 `nai-studio/年月日/随机文件名`。插件不调整桶权限，不提供图床管理。
 
+### 给支持提示词的画廊传参（可选）
+
+普通图床可以留空「额外请求参数」，或继续使用原有固定值。接入 ImgBB Gallery Worker 时，选择「自定义 HTTP → POST 表单」，上传地址填你的 Worker 的 `/upload` 地址，文件字段填 `file`，鉴权请求头填 `Authorization`，鉴权内容填 `Bearer <上传令牌>`，返回链接字段填 `data.url`。把下面这一行复制到「额外请求参数」：
+
+~~~json
+{"prompt":"{prompt}","model":"{model}","type":"image"}
+~~~
+
+- 只有整个值是 `{prompt}` 或 `{model}` 才会替换。左侧字段名可按图床要求修改；固定值（如 `image`）照常发送。不要和文件字段同名。原始 POST/PUT 和 S3/R2 不替换占位符。
+- 每张图随原文件一次发送，优先用该图内可识别的正向提示词和模型，缺项用这张图的任务记录补充。缺失、空白或超过限制（提示词 32,768、模型 256 个 UTF-16 单元）时省略对应动态字段，不截断。历史图首次上传也按此规则；已有链接直接复用，不会更新旧索引。
+- **仅对可信服务开启。** 公开画廊的访客可能搜索、复制提示词。留空只是不额外发送表单字段，原文件仍可能含有可被画廊读取的正负提示词等信息。
+
 ## 配置
 
 打开 `NAI Studio`，点右上角齿轮（「设置」页也行）。每个选项的默认值、范围和示例都在下面。
@@ -283,7 +295,7 @@
 | 鉴权请求头（`upload.auth_header`） | 默认 Authorization；也可填 X-API-Key。 |
 | 鉴权内容（`upload.auth_value`） | 填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。 |
 | 额外请求头（`upload.headers`） | 可选，JSON 字符串键值对，例如 {"Accept":"application/json"}。 |
-| 额外请求参数（`upload.params`） | 可选，表单或原始文件网址参数，例如 {"album":"art"}。请勿填写凭据。 |
+| 额外请求参数（`upload.params`） | 默认留空。固定参数如 {"album":"art"}。仅 POST 表单支持逐图取值，如 {"prompt":"{prompt}","model":"{model}","type":"image"}。缺失或超限的动态字段会省略。公开画廊可能展示提示词；原始 POST/PUT 参数随网址发送，请勿填写凭据。 |
 | 返回链接字段（`upload.result_path`） | 默认 data.url，支持嵌套 JSON 和纯文本直链。 |
 | 链接前缀（`upload.link_prefix`） | 返回相对路径时填访问域名，例如 https://img.example.com。 |
 | S3 服务端点（`upload.endpoint`） | 支持路径式寻址的 HTTPS 端点，不含桶名。 |

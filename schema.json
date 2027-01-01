@@ -586,7 +586,7 @@
         "type": "sensitive",
         "name": "额外请求参数",
         "default": "",
-        "hint": "可选，表单或原始文件网址参数，例如 {\"album\":\"art\"}。请勿填写凭据。"
+        "hint": "默认留空。固定参数如 {\"album\":\"art\"}。仅 POST 表单支持逐图取值，如 {\"prompt\":\"{prompt}\",\"model\":\"{model}\",\"type\":\"image\"}。缺失或超限的动态字段会省略。公开画廊可能展示提示词；原始 POST/PUT 参数随网址发送，请勿填写凭据。"
       },
       "result_path": {
         "type": "string",

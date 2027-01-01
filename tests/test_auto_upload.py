@@ -1,15 +1,17 @@
 """仅用回环服务器和离线替身，不连接外部图床或生图服务。"""
 
 import asyncio
+import json
 import unittest
 from copy import deepcopy
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import test_studio as fixtures
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from core.chat.message_elements import Text
 from kira_plugin_nai_studio.core.backup_format import settings_snapshot
+from kira_plugin_nai_studio.core.png_metadata import attach
 from kira_plugin_nai_studio.core.settings import normalize, with_defaults
 from kira_plugin_nai_studio.core.upload_queue import (
     MASK,
@@ -22,11 +24,14 @@ from kira_plugin_nai_studio.core.upload_transport import (
     Retryable,
     UnknownUpload,
     UploadError,
+    form_items,
     parse_link,
     upload,
 )
+from kira_plugin_nai_studio.main import upload_fields
 
 LINK = "https://img.example.com/test.png"
+WORKER_PARAMS = '{"prompt":"{prompt}","model":"{model}","type":"image"}'
 
 
 def config(**kwargs):
@@ -36,6 +41,50 @@ def config(**kwargs):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_whole_values_expand_once_and_invalid_fields_are_optional(self):
+        params = {
+            "caption": "{prompt}",
+            "model": "{model}",
+            "type": "image",
+            "album": "固定-{prompt}",
+            "custom": "{unknown}",
+            "file": "{prompt}",
+        }
+        fixed = {"type": "image", "album": "固定-{prompt}", "custom": "{unknown}"}
+
+        def render(**values):
+            return dict(form_items(params, "file", values))
+
+        self.assertEqual(render(), fixed)
+        self.assertEqual(render(prompt="  ", model=123), fixed)
+        self.assertEqual(
+            render(prompt="{model}", model="test"), {**fixed, "caption": "{model}", "model": "test"}
+        )
+        self.assertEqual(render(prompt="\ud800", model="ok"), {**fixed, "model": "ok"})
+        prompt, model = "星🌙" * 10922 + "月\n", "🌙" * 128
+        self.assertEqual(
+            render(prompt=prompt, model=model), {**fixed, "caption": prompt, "model": model}
+        )
+        self.assertEqual(render(prompt=prompt + "x", model=model + "x"), fixed)
+        self.assertEqual(
+            render(prompt="风\r\n雨\r天", model=model + "x"), {**fixed, "caption": "风\n雨\n天"}
+        )
+
+    def test_generation_fields_are_per_image_and_allowlisted(self):
+        request = {"prompt": "fallback", "model": "requested", "negative_prompt": "private"}
+        job = {
+            "request": request,
+            "image_metadata": {"source": "nai", "model": "stored"},
+            "owner": "private",
+        }
+        raw = attach(fixtures.PNG, comment=json.dumps({"prompt": "actual", "uc": "private"}))
+        self.assertEqual(upload_fields(job, raw), {"prompt": "actual", "model": "stored"})
+        job["image_metadata"] = {"source": "other", "prompt": "arbitrary EXIF note"}
+        self.assertEqual(
+            upload_fields(job, fixtures.PNG), {"prompt": "fallback", "model": "requested"}
+        )
+        self.assertEqual(upload_fields({}, fixtures.PNG), {})
+
     async def test_timeout_redirect_and_malformed_response(self):
         release = asyncio.Event()
         seen = []
@@ -149,6 +198,148 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.uploads.transport = AsyncMock(return_value=LINK)
         return self.plugin.uploads.transport
 
+    async def test_worker_batch_matches_each_original_and_reuses_links(self):
+        received = {}
+        calls = []
+
+        async def accept(req):
+            form = await req.post()
+            self.assertFalse(req.query)
+            self.assertEqual(sorted(form), ["file", "model", "prompt", "type"])
+            self.assertEqual(form["type"], "image")
+            data = form["file"].file.read()
+            received[data] = (form["prompt"], form["model"])
+            calls.append(data)
+            return web.json_response({"success": True, "data": {"url": LINK}})
+
+        app = web.Application()
+        app.router.add_post("/upload", accept)
+        async with TestServer(app, host="127.0.0.1") as server:
+            cfg = config(delivery="link", params=WORKER_PARAMS)
+            cfg["url"] = str(server.make_url("/upload"))
+            self.plugin.plugin_cfg["upload"] = cfg
+            expected = [("星空🌙\n蓝色，{model}", "relay-A"), ("山林\n白云", "relay-B")]
+            self.plugin.client.generate.side_effect = [
+                (
+                    attach(fixtures.PNG, comment=json.dumps({"prompt": p, "model": m})),
+                    "primary",
+                    None,
+                    i,
+                )
+                for i, (p, m) in enumerate(expected, 1)
+            ]
+            await self.generate(count=2)
+            await self.finish()
+            jobs = self.plugin.repo.jobs()
+            self.assertEqual(len(jobs), 2)
+            self.assertCountEqual(received.values(), expected)
+            for job in jobs:
+                data = self.plugin.repo.image_path(job["id"]).read_bytes()
+                self.assertEqual(
+                    received[data],
+                    (job["image_metadata"]["prompt"], job["image_metadata"]["model"]),
+                )
+                self.assertEqual(job["state"], "done")
+                await self.plugin.nai_retrieve(fixtures.event(), task_id=job["id"])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(self.ctx.send_message_chain.await_count, 4)
+            self.assertEqual(cfg["params"], WORKER_PARAMS)
+
+    async def test_history_uses_matching_request_or_omits_unavailable_fields(self):
+        forms = []
+
+        async def accept(req):
+            form = dict(await req.post())
+            self.assertEqual(form.pop("file").file.read(), fixtures.PNG)
+            forms.append(form)
+            return web.json_response({"data": {"url": LINK}})
+
+        app = web.Application()
+        app.router.add_post("/upload", accept)
+        async with TestServer(app, host="127.0.0.1") as server:
+            cfg = config(delivery="link", params=WORKER_PARAMS)
+            cfg["url"] = str(server.make_url("/upload"))
+            self.plugin.plugin_cfg["upload"] = cfg
+            event = fixtures.event()
+            owner = self.plugin.owner(event)
+            self.ctx.sessions[event.sid] = event.session
+            previous = {"prompt": "unrelated", "model": "other"}
+            self.plugin.repo.save_state(owner, {"last": previous})
+            long_prompt = "秋天\n" * 3000
+            for request in (
+                {"prompt": long_prompt, "model": "old-model"},
+                {},
+                {"prompt": "🌙" * 16385, "model": "ok"},
+            ):
+                row = self.plugin.repo.add_finished(
+                    {
+                        "owner": owner,
+                        "sid": event.sid,
+                        "batch": "",
+                        "count": 1,
+                        "source": "test",
+                        "request": request,
+                    }
+                )
+                self.plugin.repo.write_image(row["id"], fixtures.PNG)
+                await self.plugin.nai_retrieve(event, task_id=row["id"])
+                await self.plugin.nai_resend(event, image=row["id"])
+            self.assertEqual(
+                forms,
+                [
+                    {"type": "image", "prompt": long_prompt, "model": "old-model"},
+                    {"type": "image"},
+                    {"type": "image", "model": "ok"},
+                ],
+            )
+            self.plugin.client.generate.assert_not_awaited()
+
+    async def test_ordinary_host_and_non_form_never_evaluate_image_fields(self):
+        received = []
+
+        async def accept(req):
+            if req.content_type == "multipart/form-data":
+                fields = dict(await req.post())
+                data = fields.pop("file").file.read()
+            else:
+                data = await req.read()
+                fields = req.query
+            received.append((data, dict(fields)))
+            return web.json_response({"data": {"url": LINK}})
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", accept)
+        async with TestServer(app, host="127.0.0.1") as server:
+            cfg = config(params='{"album":"art"}')
+            cfg["url"] = str(server.make_url("/upload"))
+            self.plugin.plugin_cfg["upload"] = cfg
+            metadata = Mock(return_value={"prompt": "not-for-url", "model": "secret-model"})
+            for kind in ("multipart", "post", "put", "s3"):
+                if kind == "s3":
+                    cfg.update(
+                        backend="s3",
+                        bucket="bucket",
+                        endpoint=str(server.make_url("/")),
+                        public_url="https://img.example.com",
+                        access_key="testid",
+                        secret_key="offline",
+                    )
+                elif kind != "multipart":
+                    cfg.update(format=kind, params=WORKER_PARAMS)
+                await self.plugin.uploads.schedule(
+                    kind, destination(cfg), lambda: fixtures.PNG, metadata=metadata
+                )
+            metadata.assert_not_called()
+            self.assertEqual(
+                received,
+                [
+                    (fixtures.PNG, {"album": "art"}),
+                    (fixtures.PNG, json.loads(WORKER_PARAMS)),
+                    (fixtures.PNG, json.loads(WORKER_PARAMS)),
+                    (fixtures.PNG, {}),
+                ],
+            )
+
     async def test_three_variants_survive_partial_upload_failure(self):
         await self.generate()
         await self.finish()
@@ -162,6 +353,40 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.await_count, 3)
         self.assertEqual(self.ctx.send_message_chain.await_count, 2)
         self.assertEqual(len(self.plugin.repo.jobs()), 4)
+
+    async def test_derived_image_and_first_resend_use_selected_batch_item(self):
+        event = fixtures.event()
+        self.ctx.sessions[event.sid] = event.session
+        owner = self.plugin.owner(event)
+        requests = [
+            {"model": "nai-diffusion-4-5-full", "prompt": "selected tree"},
+            {"model": "nai-diffusion-4-5-full", "prompt": "unrelated sky"},
+        ]
+        ids = []
+        for request in requests:
+            job = self.plugin.repo.add_finished(
+                {
+                    "owner": owner,
+                    "sid": event.sid,
+                    "batch": "",
+                    "count": 1,
+                    "request": request,
+                    "source": "test",
+                }
+            )
+            self.plugin.repo.write_image(job["id"], fixtures.PNG)
+            ids.append(job["id"])
+        self.plugin.repo.save_state(owner, {"last_batch": ids, "last": requests[-1]})
+        transport = self.setup_upload()
+        self.plugin.plugin_cfg["upload"]["params"] = WORKER_PARAMS
+        await self.plugin.nai_resend(event, index=1)
+        await self.plugin.nai_upscale(event, index=1, local=True)
+        self.plugin.client.augment = AsyncMock(return_value=[fixtures.PNG])
+        await self.plugin.nai_augment(event, effect="colorize", index=1)
+        self.assertEqual(transport.await_count, 3)
+        for call in transport.await_args_list:
+            self.assertEqual(call.kwargs["image_fields"], requests[0])
+        self.plugin.client.generate.assert_not_awaited()
 
     async def test_local_upscale_only_sends_link(self):
         await self.generate()
@@ -178,12 +403,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_image_reply_does_not_wait(self):
         start, release = asyncio.Event(), asyncio.Event()
 
-        async def slow(*args):
+        async def slow(*args, image_fields):
             start.set()
             await release.wait()
             return LINK
 
         transport = self.setup_upload("image")
+        self.plugin.plugin_cfg["upload"]["params"] = WORKER_PARAMS
         transport.side_effect = slow
         await self.generate()
         await asyncio.wait_for(start.wait(), 15)
@@ -198,6 +424,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         release.set()
         await asyncio.gather(*self.plugin.uploads.pending.values())
+        fields = transport.await_args.kwargs["image_fields"]
+        self.assertEqual(fields, {k: job["request"][k] for k in ("prompt", "model")})
 
     async def test_one_generation_slot_two_images_partial_failure(self):
         self.plugin.worker.semaphore = asyncio.Semaphore(1)
