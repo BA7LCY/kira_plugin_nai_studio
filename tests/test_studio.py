@@ -3611,19 +3611,46 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http.put(path, json=latest)).status_code, 422)
         self.assertEqual(self.manager.plugin_instances[PLUGIN_ID].plugin_cfg["nai4"]["steps"], 22)
 
-    async def test_upload_credentials_masked_and_preserved(self):
+    async def test_upload_settings_plaintext_roundtrip_requires_login(self):
         path = f"/api/plugin/{PLUGIN_ID}/config"
+        self.assertEqual((await self.http.get(path)).status_code, 401)
         self.http.cookies.set("kira_token", self.token)
         data = (await self.http.get(path)).json()
-        data["config"]["upload"].update(enabled=True, url="https://offline.example.com/upload",
-                                        auth_value="offline-demo-value", delivery="link")
-        for _ in range(2):
-            response = await self.http.put(path, json={"revision": data["revision"], "config": data["config"]})
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertNotIn("offline-demo-value", response.text)
+        example = {
+            "auth_value": "Bearer example-only",
+            "headers": '{"Accept":"image/png"}',
+            "params": '{"prompt":"{prompt}","model":"{model}","type":"image"}',
+            "access_key": "sample-id",
+            "secret_key": "sample-value",
+        }
+        native = json.loads((ROOT / "schema.json").read_text(encoding="utf-8"))
+        for key in example:
+            multiline = key in {"headers", "params"}
+            self.assertEqual(native["upload"]["fields"][key]["type"], "text" if multiline else "string")
+            self.assertEqual(data["schema"]["upload"]["fields"][key]["type"], "textarea" if multiline else "string")
+        data["config"]["upload"].update(url="https://upload.example.test/file",
+                                        endpoint="https://storage.example.test")
+        changed = dict(example, auth_value="new-demo", headers="{}", params='{"album":"art"}',
+                       access_key="new-id", secret_key="new-value")
+        for step, expected in enumerate((example, example, changed, dict.fromkeys(example, ""))):
+            if step == 1:
+                data["config"]["upload"]["timeout"] = 45
+            else:
+                data["config"]["upload"].update(expected)
+            payload = {"revision": data["revision"], "config": data["config"]}
+            response = await self.http.put(path, json=payload)
+            self.assertEqual(response.status_code, 200)
             data = (await self.http.get(path)).json()
-            self.assertEqual(data["config"]["upload"]["auth_value"], "••••••••")
-            self.assertEqual(self.manager.get_plugin_config(PLUGIN_ID)["upload"]["auth_value"], "offline-demo-value")
+            for cfg in (data["config"], response.json()["config"], self.manager.get_plugin_config(PLUGIN_ID)):
+                self.assertEqual({key: cfg["upload"][key] for key in expected}, expected)
+            if step == 1:
+                blocked = dict(data["config"]["upload"], url="https://other.example.test/upload")
+                response = await self.http.put(path, json={"revision": data["revision"],
+                    "config": {**data["config"], "upload": blocked}})
+                self.assertEqual(response.status_code, 422)
+        self.http.cookies.clear()
+        self.assertEqual((await self.http.get(path)).status_code, 401)
+        self.assertEqual((await self.http.put(path, json=payload)).status_code, 401)
 
     async def test_fresh_install_gets_webui_defaults_from_the_shared_schema(self):
         native = self.manager.get_plugin_schema(PLUGIN_ID)

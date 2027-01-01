@@ -14,11 +14,9 @@ from kira_plugin_nai_studio.core.backup_format import settings_snapshot
 from kira_plugin_nai_studio.core.png_metadata import attach
 from kira_plugin_nai_studio.core.settings import normalize, with_defaults
 from kira_plugin_nai_studio.core.upload_queue import (
-    MASK,
     UploadQueue,
     destination,
     merge_config,
-    public_config,
 )
 from kira_plugin_nai_studio.core.upload_transport import (
     Retryable,
@@ -168,13 +166,30 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
     def test_secrets_and_invalid_links(self):
         current = {"upload": config(auth_value="offline-value")}
-        view = public_config(deepcopy(current))
-        self.assertEqual(view["upload"]["auth_value"], MASK)
-        self.assertEqual(merge_config(view, current), current)
+        current["upload"].update(
+            headers='{"Accept":"image/png"}', params=WORKER_PARAMS,
+            endpoint="https://storage.example.test", access_key="demo-id", secret_key="demo-value",
+        )
         self.assertNotIn("upload", settings_snapshot(current))
-        view["upload"]["url"] = "https://other.example.com"
-        with self.assertRaises(ValueError):
-            merge_config(view, current)
+        self.assertEqual(merge_config({}, current), current)
+        for address, keys in (("url", ("auth_value", "headers", "params")),
+                              ("endpoint", ("access_key", "secret_key"))):
+            for key in keys:
+                with self.subTest(field=key):
+                    view = deepcopy(current)
+                    view["upload"][key] = "••••••••"
+                    self.assertEqual(merge_config(view, current), current)
+                    view["upload"][address] = "https://other.example.test"
+                    for name in keys:
+                        if name != key:
+                            view["upload"][name] = ""
+                    with self.assertRaisesRegex(ValueError, "更换上传服务"):
+                        merge_config(view, current)
+                    view["upload"][key] = current["upload"][key]
+                    with self.assertRaisesRegex(ValueError, "更换上传服务"):
+                        merge_config(view, current)
+                    view["upload"][key] = ""
+                    self.assertEqual(merge_config(view, current), view)
         for raw in (
             b"{}",
             b"javascript:bad",

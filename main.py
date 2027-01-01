@@ -173,7 +173,7 @@ from .core.transfer_exports import (
     build_presets_export,
 )
 from .core.transfer_store import TransferStore
-from .core.upload_queue import UploadError, UploadQueue, merge_config, policy, public_config
+from .core.upload_queue import UploadError, UploadQueue, merge_config, policy
 
 PLUGIN_ID = "kira_plugin_nai_studio"
 # 接单只说明已入队；原句对齐 AIIMG，不放进固定工具定义。
@@ -5883,7 +5883,7 @@ class NaiStudio(BasePlugin):
         )
         return {
             "revision": revision(config),
-            "config": public_config(canonical(with_defaults(config))),
+            "config": canonical(with_defaults(config)),
             "schema": schema(),
             "version": self.manifest_version(),
             "active_tasks": len(self.worker.tasks) + int(self._ai_upscaler.busy) + len(self.uploads.pending),
@@ -5916,7 +5916,7 @@ class NaiStudio(BasePlugin):
             self.adopt_config(updated)
             self.forget_changed_health(current, config)
             return {
-                "config": public_config(canonical(with_defaults(updated))),
+                "config": canonical(with_defaults(updated)),
                 "revision": revision(updated),
                 "schema": schema(),
                 "active_tasks": 0,

@@ -21,33 +21,31 @@ from .upload_transport import (
     validate,
 )
 
-MASK = "••••••••"
-PRIVATE = ("auth_value", "access_key", "secret_key", "headers", "params")
-
-
-def public_config(config):
-    values = config.get("upload", {})
-    for key in PRIVATE:
-        if values.get(key):
-            values[key] = MASK
-    return config
+_LEGACY_MASK = "••••••••"
+_UPLOAD_FIELDS = {
+    "url": ("auth_value", "headers", "params"),
+    "endpoint": ("access_key", "secret_key"),
+}
 
 
 def merge_config(incoming, current):
+    """兼容旧页面的掩码；更换服务时不自动沿用原服务的凭据。"""
     previous = current.get("upload", {})
     value = incoming.get("upload", previous)
     if not isinstance(value, dict):
         raise ValueError("上传配置需为对象")
     values = dict(value)
-    for key in PRIVATE:
-        if values.get(key) == MASK:
-            address = "endpoint" if key in ("access_key", "secret_key") else "url"
-            if (
-                not isinstance(values.get(address, ""), str)
-                or urlsplit(values.get(address, ""))[:2] != urlsplit(previous.get(address, ""))[:2]
-            ):
+    for address, keys in _UPLOAD_FIELDS.items():
+        new_url = values.get(address, "")
+        if not isinstance(new_url, str):
+            raise ValueError("上传地址需为文本")
+        changed = urlsplit(new_url)[:2] != urlsplit(previous.get(address, ""))[:2]
+        for key in keys:
+            saved = previous.get(key, "")
+            if values.get(key) == _LEGACY_MASK:
+                values[key] = saved
+            if changed and saved and values.get(key) == saved:
                 raise ValueError("更换上传服务地址时请重新填写或清空对应凭据和额外参数")
-            values[key] = previous.get(key, "")
     return {**incoming, "upload": values}
 
 

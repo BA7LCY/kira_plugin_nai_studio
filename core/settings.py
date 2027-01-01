@@ -83,7 +83,8 @@ def normalize(config):
                 not isinstance(value, str) or len(value) > 16000
             ):
                 raise ValueError(f"{item['name']} 需为字符串且不超过 16000 字符")
-            if kind in {"string", "textarea"} and value.count(PLACEHOLDER) > 1:
+            if (kind in {"string", "textarea"} and value.count(PLACEHOLDER) > 1
+                    and not (section == "upload" and key in {"auth_value", "headers", "params", "access_key", "secret_key"})):
                 raise ValueError(
                     f"{item['name']} 里的 {PLACEHOLDER} 只能出现一次"
                 )

@@ -633,7 +633,7 @@
         }
       },
       "auth_value": {
-        "type": "sensitive",
+        "type": "string",
         "name": "鉴权内容",
         "default": "",
         "hint": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。",
@@ -642,7 +642,7 @@
         }
       },
       "headers": {
-        "type": "sensitive",
+        "type": "textarea",
         "name": "额外请求头",
         "default": "",
         "hint": "可选，JSON 字符串键值对，例如 {\"Accept\":\"application/json\"}。",
@@ -651,7 +651,7 @@
         }
       },
       "params": {
-        "type": "sensitive",
+        "type": "textarea",
         "name": "额外请求参数",
         "default": "",
         "hint": "默认留空。固定参数如 {\"album\":\"art\"}。仅 POST 表单支持逐图取值，如 {\"prompt\":\"{prompt}\",\"model\":\"{model}\",\"type\":\"image\"}。缺失或超限的动态字段会省略。公开画廊可能展示提示词；原始 POST/PUT 参数随网址发送，请勿填写凭据。",
@@ -705,7 +705,7 @@
         }
       },
       "access_key": {
-        "type": "sensitive",
+        "type": "string",
         "name": "访问密钥 ID",
         "default": "",
         "hint": "填写仅允许写入目标目录的访问密钥 ID。",
@@ -714,7 +714,7 @@
         }
       },
       "secret_key": {
-        "type": "sensitive",
+        "type": "string",
         "name": "访问密钥",
         "default": "",
         "hint": "填写对应的 Secret Access Key。",
